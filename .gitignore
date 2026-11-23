@@ -1,0 +1,15 @@
+/.env
+/.ark-api-key
+/.ark-https-proxy
+/.qwen-api-key
+/.microsoft-speech-sdk/
+/.offline-tts/
+/runs/
+/.waypoints.lock
+/*.mp4
+/observation-test.jpg
+/observation-test.wav
+/voice-samples/
+/handoff/reference/*.tar
+__pycache__/
+*.pyc

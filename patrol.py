@@ -1,0 +1,717 @@
+"""S10 Pro 四点巡检，默认模拟运行。"""
+
+import argparse
+import base64
+from contextlib import nullcontext
+from datetime import datetime
+import fcntl
+from functools import partial
+import io
+import json
+import math
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from inspection_media import (
+    ArkVision, BodySpeaker, MediaError, atomic_write, capture_frame, checked_camera_url,
+    reading_text, require_program,
+)
+from microsoft_offline_speech import MicrosoftOfflineSpeaker
+from offline_speech import DEFAULT_SPEED, DEFAULT_VOICE, OFFLINE_VOICES, OfflineSpeaker, ThrottledOfflineSpeaker
+from play_on_aos import check_audio
+from qwen_omni import MODEL as QWEN_MODEL, OmniAudioError, OmniResponse, QwenOmni, check_wav, convert_audio, elapsed, receive_stream
+from route_store import RouteStore
+from s10_navigation import ACTIVE_STATUSES, NavigationError, NavigationTimeout, RobotClient, terminal_status
+from s10_nos_navigation import NosRobotClient
+from waypoints import (
+    MIN_SPACING_M, MIN_TURN_RAD, POINT_NAMES, POINTS_FILE, POSE_FIELDS, WaypointError,
+    active_map, distance_xy, yaw_distance,
+)
+
+
+PROJECT = Path(__file__).resolve().parent
+SIMULATION_IMAGE = PROJECT / "handoff" / "images" / "contact-pressure-gauge.jpg"
+RUNS = PROJECT / "runs"
+STOP_UNKNOWN = "停止状态未知，请用 G12 核实或接管"
+
+
+class PatrolError(Exception):
+    pass
+
+
+class PointMismatch(PatrolError):
+    def __init__(self, message, pose):
+        super().__init__(message)
+        self.pose = pose
+
+
+EXPECTED_ERRORS = (PatrolError, NavigationError, MediaError, WaypointError, OSError, ValueError, OverflowError, subprocess.SubprocessError)
+
+
+def timestamp():
+    return datetime.now().astimezone().isoformat(timespec="milliseconds")
+
+
+def print_json(data):
+    print(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False))
+
+
+class RunJournal:
+    def __init__(self, directory, simulated, gate, gauge_name, route, vision):
+        self.directory = directory
+        self.data = {
+            "simulated": simulated, "gate": gate, "vision": vision, "gauge_name": gauge_name, "route": route,
+            "started_at": timestamp(), "stage": "starting", "inspection_point": "B", "events": [],
+            "timings_s": dict.fromkeys(("capture", "first_audio_from_request", "last_audio_from_request",
+                                        "qwen_request", "audio_conversion", "aos_playback", "b_stop_to_release")),
+        }
+
+    def update(self, stage, *, best_effort=False, **details):
+        self.data.update(details, stage=stage)
+        self.data["events"].append({"stage": stage, "time": timestamp()})
+        if best_effort:
+            self.checkpoint()
+        else:
+            self.persist()
+        print(stage, flush=True)
+
+    def checkpoint(self):
+        try:
+            self.persist()
+        except OSError:
+            print(f"无法写入巡检日志 {self.directory / 'result.json'}", file=sys.stderr, flush=True)
+
+    def persist(self):
+        record = json.dumps(self.data, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+        atomic_write(self.directory / "result.json", record.encode("utf-8"))
+
+
+class LiveRobot:
+    def __init__(self, client, route, nav_timeout, journal, map_info, verified_nav_values=False):
+        self.client = client
+        self.route = route
+        self.nav_timeout = nav_timeout
+        self.journal = journal
+        self.map_info = map_info
+        self.verified_nav_values = verified_nav_values
+        self.pending = None
+        self.frozen = False
+        self.used_values = set()
+        if self.map_info[:2] != (route["map_name"], route["map_id"]):
+            raise PatrolError("已录点位与当前激活地图不一致。")
+
+    def require_same_map(self):
+        if active_map() != self.map_info:
+            raise PatrolError("巡检期间地图或定位服务发生变化。")
+
+    def require_position_at(self, name, pose):
+        points = self.route["points"]
+        target = points[name]
+        distances = (distance_xy(target, point) for other, point in points.items() if other != name)
+        position_limit = min((distance / 2 for distance in distances if distance >= MIN_SPACING_M), default=0.20)
+        if distance_xy(pose, target) > min(0.20, position_limit):
+            raise PointMismatch(f"停稳位置与录入的 {name} 点不符。", pose)
+
+    def check_at(self, name):
+        self.require_same_map()
+        self.client.require_idle()
+        values = self.client.stable_pose(timeout=8)
+        self.client.require_idle()
+        self.require_same_map()
+        pose = dict(zip(POSE_FIELDS, values))
+        self.require_position_at(name, pose)
+        points = self.route["points"]
+        target = points[name]
+        separations = [(distance_xy(target, point), yaw_distance(target, point))
+                       for other, point in points.items() if other != name]
+        yaw_limit = min((angle / 2 for distance, angle in separations
+                         if distance < MIN_SPACING_M and angle >= MIN_TURN_RAD), default=MIN_TURN_RAD)
+        if yaw_distance(pose, target) > min(MIN_TURN_RAD, yaw_limit):
+            raise PointMismatch(f"当前朝向与录入的 {name} 点不符。", pose)
+        return pose
+
+    def go(self, name):
+        if self.frozen:
+            raise PatrolError("本次巡检已冻结后续目标。")
+        self.require_same_map()
+        self.client.require_idle()
+        value = 0
+        if self.verified_nav_values:
+            value = 0x40000000 + secrets.randbelow(0x40000000)
+            while value in self.used_values:
+                value = 0x40000000 + secrets.randbelow(0x40000000)
+            self.used_values.add(value)
+        goal = {"point": name, "value": value, "map_id": self.route["map_id"], "time": timestamp()}
+        self.journal.data.setdefault("navigation_goals", []).append(goal)
+        self.journal.persist()
+        self.require_same_map()
+        options = {}
+        if isinstance(self.client, NosRobotClient) and name != "A":
+            previous = POINT_NAMES[POINT_NAMES.index(name) - 1]
+            options["verify_origin"] = partial(self.require_position_at, previous)
+        self.pending = goal
+        result = self.client.navigate(name, self.route["points"][name], self.route["map_id"], self.nav_timeout, value,
+                                      **options)
+        self.pending = None
+        return result
+
+    def recover_stop(self, state):
+        """原会话内有任务归属证据时才发全局取消。"""
+        self.frozen = True
+        if not self.client.usable:
+            state["reason"] = "导航连接已中断"
+            return
+        self.require_same_map()
+        before = state["status_before"] = self.client.status(timeout=3)
+        if not terminal_status(before):
+            owned = (self.pending and self.pending["value"] != 0 and before["Value"] == self.pending["value"]
+                     and before["Status"] in ACTIVE_STATUSES and before["ErrorCode"] == 0)
+            if not owned:
+                state["reason"] = "导航仍活跃或异常，无法确认归属"
+                return
+            self.require_same_map()
+            state["cancel_requested"] = True
+            state["cancel_outcome"] = "unconfirmed"
+            self.journal.checkpoint()
+            try:
+                acknowledgement = self.client.cancel()
+            except NavigationError as error:
+                state["cancel_outcome"] = "timeout" if isinstance(error, NavigationTimeout) else "unknown"
+                state["cancel_error"] = str(error)
+            else:
+                state["cancel_ack"] = acknowledgement
+                state["cancel_outcome"] = "accepted" if acknowledgement["ErrorCode"] == 0 else "rejected"
+            self.journal.checkpoint()
+        self.verify_stop(state)
+
+    def verify_stop(self, state):
+        deadline = time.monotonic() + 6
+        while True:
+            self.require_same_map()
+            status = state["status_after"] = self.client.status(timeout=2)
+            if terminal_status(status):
+                break
+            if (not state["cancel_requested"] or status["Value"] != self.pending["value"]
+                    or time.monotonic() >= deadline):
+                state["reason"] = "导航状态未进入可核验的终态"
+                return
+            time.sleep(0.2)
+        pose = self.client.stable_pose(timeout=4)
+        final = state["status_final"] = self.client.status(timeout=2)
+        self.require_same_map()
+        if final != status:
+            state["reason"] = "停稳核验期间导航状态发生变化"
+            return
+        if (state["cancel_requested"] and status["Status"] != 0
+                and status["Value"] != self.pending["value"]):
+            state["reason"] = "取消后的终态无法关联本次目标"
+            return
+        state.update(stop_verified=True, pose=dict(zip(POSE_FIELDS, pose)))
+
+
+class SimulatedRobot:
+    def __init__(self, route):
+        self.route = route
+        self.current_point = "A"
+
+    def check_at(self, name):
+        if self.current_point != name:
+            raise PatrolError(f"模拟机器人尚未到达 {name}。")
+        return self.route["points"][name]
+
+    def go(self, name):
+        self.current_point = name
+        return {"Value": 0, "Status": 4, "ErrorCode": 0, "simulated": True}
+
+
+def simulation_route():
+    return {"map_name": "模拟地图", "map_id": 0, "frame": "map", "points": {
+        name: {"x_m": float(index), "y_m": 0.0, "z_m": 0.0, "yaw_rad": math.pi / 2 if name == "B" else 0.0}
+        for index, name in enumerate(POINT_NAMES)
+    }}
+
+
+def manual_continue():
+    try:
+        reply = input("已在第 2 点 B 等待。现场确认后输入 continue 继续。\n")
+    except EOFError as error:
+        raise PatrolError("未收到人工继续确认。") from error
+    if reply.strip() != "continue":
+        raise PatrolError("未收到人工继续确认。")
+
+
+def play_aos(wav, request_id):
+    payload = {"request_id": request_id, "wav_path": str(wav)}
+    try:
+        output = subprocess.run([sys.executable, "-B", str(PROJECT / "play_on_aos.py")], timeout=28,
+                                capture_output=True, input=json.dumps(payload).encode(), check=True)
+    except subprocess.TimeoutExpired as error:
+        raise MediaError("等待 AOS 播放完成超时。") from error
+    except subprocess.CalledProcessError as error:
+        lines = error.stderr.decode(errors="replace").splitlines()
+        detail = lines[-1] if lines else f"适配器退出码 {error.returncode}"
+        raise MediaError(f"AOS 未确认播完。{detail}") from error
+    try:
+        return json.loads(output.stdout)
+    except ValueError as error:
+        raise MediaError("AOS 播放未返回有效完成回执。") from error
+
+
+def play_recorded(journal, wav, play):
+    request_id = uuid4().hex
+    journal.update("playing", playback={"request_id": request_id, "status": "started", "wav_path": wav.name})
+    started = time.monotonic()
+    try:
+        receipt = play(wav, request_id)
+        if not isinstance(receipt, dict) or receipt.get("request_id") != request_id or receipt.get("status") != "completed":
+            raise MediaError("AOS 未确认本次音频已经播完。")
+    finally:
+        journal.data["timings_s"]["aos_playback"] = elapsed(started)
+    journal.update("playback_completed", playback=receipt | {"wav_path": wav.name})
+
+
+def qwen_observation(journal, image, describe, play, play_audio=True):
+    result = OmniResponse()
+    try:
+        describe(image, result)
+    except OmniAudioError:
+        journal.data["stage"] = "receiving_audio"
+        raise
+    finally:
+        metrics = journal.data["timings_s"]
+        metrics.update(first_audio_from_request=result.first_audio_s, last_audio_from_request=result.last_audio_s,
+                       qwen_request=result.request_s)
+        journal.data.update(observation={"confirmed": bool(result.description) and result.done
+                                        and result.finish_reason == "stop", "description": result.description or None},
+                            qwen_result="qwen.json")
+        result.save(journal.directory)
+    journal.update("qwen_received", announcement=result.description)
+    journal.update("converting_audio")
+    started = time.monotonic()
+    try:
+        wav = convert_audio(result, journal.directory)
+    finally:
+        metrics["audio_conversion"] = elapsed(started)
+    journal.update("audio_ready", announcement_wav=wav.name)
+    if play_audio:
+        play_recorded(journal, wav, play)
+
+
+def observe_at_b(journal, capture, recognize, play, omni=None):
+    scene = journal.data["vision"] == "scene"
+    field = "observation" if scene else "reading"
+    unavailable = {"confirmed": False, "description": None} if scene else {
+        "confirmed": False, "value": None, "unit": "MPa",
+    }
+    image = journal.directory / ("observation.jpg" if scene else "gauge.jpg")
+    journal.update("capturing")
+    started = time.monotonic()
+    try:
+        capture(image)
+    finally:
+        journal.data["timings_s"]["capture"] = elapsed(started)
+    journal.update("recognizing", image_path=image.name, captured_at=timestamp(), **{field: unavailable})
+    if omni is not None:
+        qwen_observation(journal, image, omni, play)
+        return
+    result = recognize(image)
+    if scene:
+        text = f"观察点，{result['description']}" if result["confirmed"] else "观察点，画面未确认。"
+    else:
+        text = reading_text(journal.data["gauge_name"], result)
+    journal.update("observation_ready", announcement=text, **{field: result})
+    if isinstance(play, OfflineSpeaker):
+        journal.update("converting_audio")
+        started = time.monotonic()
+        wav = journal.directory / "announcement.wav"
+        try:
+            play.synthesize_wav(text, wav)
+        finally:
+            journal.data["timings_s"]["audio_conversion"] = elapsed(started)
+        play_recorded(journal, wav, play_aos)
+    else:
+        journal.update("playing", playback={"status": "started"})
+        started = time.monotonic()
+        try:
+            receipt = play(text, journal.directory)
+            if not isinstance(receipt, dict) or receipt.get("status") != "completed":
+                raise MediaError("机身未确认本次播报已经完成。")
+        finally:
+            journal.data["timings_s"]["aos_playback"] = elapsed(started)
+        journal.update("playback_completed", playback=receipt)
+    if not result["confirmed"]:
+        raise PatrolError("识别结果未确认，原图已保存，请现场核对。")
+
+
+def execute_patrol(robot, journal, gate, capture, recognize, play, omni=None, *, stop_at_b=False):
+    journal.update("checking_start")
+    try:
+        pose_a = robot.check_at("A")
+    except PointMismatch as mismatch:
+        journal.update("navigating_a", initial_pose=mismatch.pose, start_adjustment=str(mismatch))
+        result_a = robot.go("A")
+        journal.update("checking_stop_a", navigation_a=result_a)
+        pose_a = robot.check_at("A")
+        journal.update("stopped_at_a", pose_a=pose_a)
+    journal.update("navigating_b", start_pose=pose_a)
+    result_b = robot.go("B")
+    journal.update("checking_stop_b", navigation_b=result_b)
+    pose_b = robot.check_at("B")
+    at_b = time.monotonic()
+    journal.update("stopped_at_b", pose_b=pose_b)
+    if stop_at_b:
+        journal.update("completed", test_end_point="B", completed_at=timestamp())
+        return
+    finish_from_b(robot, journal, gate, capture, recognize, play, omni, at_b)
+
+
+def finish_from_b(robot, journal, gate, capture, recognize, play, omni, at_b):
+    if gate == "manual":
+        journal.update("waiting_for_continue")
+        manual_continue()
+        journal.update("operator_confirmed")
+    else:
+        observe_at_b(journal, capture, recognize, play, omni)
+    journal.update("rechecking_b")
+    release_pose = robot.check_at("B")
+    journal.data["timings_s"]["b_stop_to_release"] = elapsed(at_b)
+    journal.update("b_release_confirmed", pose_b_at_release=release_pose)
+    for name in POINT_NAMES[2:]:
+        suffix = name.lower()
+        journal.update(f"navigating_{suffix}")
+        result = robot.go(name)
+        journal.update(f"checking_stop_{suffix}", **{f"navigation_{suffix}": result})
+        pose = robot.check_at(name)
+        journal.update(f"stopped_at_{suffix}", **{f"pose_{suffix}": pose})
+    journal.update("completed", completed_at=timestamp())
+
+
+def simulate_omni(_image, result):
+    started = time.monotonic()
+    pcm = base64.b64encode(b"\0\0" * 4800).decode()
+    chunks = [{"content": "画面里有一块圆形压力表和黄色管道。"}, {"audio": {"data": pcm[:181]}},
+              {"audio": {"data": pcm[181:]}}]
+    frames = [{"choices": [{"delta": delta, "finish_reason": reason}]} for delta, reason in
+              [*((chunk, None) for chunk in chunks), ({}, "stop")]]
+    stream = b"".join(b"data: " + json.dumps(frame).encode() + b"\n\n" for frame in frames) + b"data: [DONE]\n\n"
+    receive_stream(io.BytesIO(stream), result, started, started + 5)
+    result.request_s = elapsed(started)
+
+
+def confirm_route(route, stop_at_b=False):
+    print(f"地图 {route['map_name']}　MapID {route['map_id']}　路线 {route['route_name']}", flush=True)
+    points = POINT_NAMES[:2] if stop_at_b else POINT_NAMES
+    direction = {name: "倒退到点" if route["points"][name].get("reverse") else "前进到点" for name in points}
+    print(" → ".join(f"{name}（{direction[name]}{'，已在起点则跳过' if name == 'A' else ''}）"
+                     for name in points), flush=True)
+    try:
+        if input("请确认机器人已停稳、到 A 的路线通畅，且本程序是唯一导航任务发起方。输入 START 启动。\n").strip() == "START":
+            return
+    except EOFError:
+        pass
+    raise PatrolError("未收到实机启动确认。")
+
+
+def observation_handlers(args, journal):
+    if args.gate == "manual":
+        return (None, None, None, None)
+    scene = args.vision == "scene"
+    qwen_scene = scene and args.scene_provider == "qwen"
+    if scene:
+        journal.data["scene_provider"] = args.scene_provider
+    if not args.live:
+        def capture_example(path):
+            atomic_write(path, SIMULATION_IMAGE.read_bytes())
+
+        if qwen_scene:
+            return (capture_example, None,
+                    lambda _wav, request_id: {"request_id": request_id, "status": "completed", "simulated": True},
+                    simulate_omni)
+        result = ({"confirmed": True, "description": "圆形压力表和黄色管道。"} if scene else
+                  {"confirmed": True, "value": min(0.42, args.max_mpa), "unit": "MPa"})
+        return (capture_example, lambda _: result,
+                lambda *_: {"status": "completed", "simulated": True}, None)
+    camera = checked_camera_url()
+    parsed = urlsplit(camera)
+    journal.data["camera"] = {"host": parsed.hostname, "port": parsed.port, "path": parsed.path}
+    capture = partial(capture_frame, camera)
+    if qwen_scene:
+        omni = QwenOmni.from_environment()
+        journal.data["qwen_config"] = {"model": QWEN_MODEL, "url": omni.url, "voice": omni.voice}
+        check_aos_audio()
+        return (capture, None, play_aos, omni.describe)
+    vision = ArkVision.from_environment()
+    if scene:
+        check_aos_audio()
+        speaker = ThrottledOfflineSpeaker.from_installation()
+        journal.data["speech_config"] = {"voice": speaker.voice, "speed": speaker.speed}
+        return (capture, partial(vision.recognize_scene, objects_only=True), speaker, None)
+    if os.environ.get("S10_PLAY_COMMAND") and os.environ.get("S10_AUDIO_MODE", "text") == "text":
+        play = BodySpeaker.from_environment().play
+    else:
+        check_aos_audio()
+        play = ThrottledOfflineSpeaker.from_installation()
+    return (capture, partial(vision.recognize, max_mpa=args.max_mpa), play, None)
+
+
+def check_aos_audio():
+    try:
+        check_audio()
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        raise MediaError(f"AOS 播放前置检查失败：{error}") from error
+
+
+def save_failure(journal, error, robot=None):
+    failed_stage = journal.data["stage"]
+    interrupted = isinstance(error, KeyboardInterrupt)
+    problem = "操作员中断，已冻结后续目标。" if interrupted else str(error)
+    if journal.data.get("playback", {}).get("status") == "started":
+        journal.data["playback"].update(status="unconfirmed", error=problem)
+    stop = {"cancel_requested": False, "cancel_outcome": "not_sent", "cancel_ack": None, "stop_verified": False}
+    if robot is not None:
+        robot.frozen = True
+    journal.update("scheduling_frozen", best_effort=True, failed_stage=failed_stage, error=problem)
+    if robot is not None:
+        journal.data["stop"] = stop
+        try:
+            robot.recover_stop(stop)
+        except KeyboardInterrupt:
+            stop["reason"] = "停车核验被再次中断"
+        except EXPECTED_ERRORS as followup:
+            stop["reason"] = str(followup)
+        if not stop["stop_verified"]:
+            stop["message"] = STOP_UNKNOWN
+            print(STOP_UNKNOWN, file=sys.stderr, flush=True)
+    journal.update("interrupted" if interrupted else "paused", best_effort=True)
+
+
+def run_patrol(args):
+    live = args.live
+    backend = getattr(args, "nav_backend", "aos")
+    stop_at_b = getattr(args, "stop_at_b", False)
+    if backend == "nos" and args.verified_nav_values:
+        raise PatrolError("NOS 本机导航接口不提供可核验的任务编号。")
+    map_info = None
+    if live or args.route:
+        if not args.route:
+            raise PatrolError("实机巡检必须用 --route 明确选择当前地图的路线。")
+        map_info = active_map()
+        route = RouteStore().select(map_info, args.route, complete=True)
+    else:
+        route = simulation_route()
+
+    RUNS.mkdir(exist_ok=True)
+    with ((RUNS / ".live.lock").open("a") if live else nullcontext()) as lock:
+        if live:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise PatrolError("已有一个本项目的实机巡检进程。") from error
+        prefix = datetime.now().strftime("%Y%m%d-%H%M%S-")
+        directory = Path(tempfile.mkdtemp(prefix=prefix, dir=RUNS))
+        journal = RunJournal(directory, not live, args.gate, args.gauge_name, route, args.vision)
+        print(f"{'实机' if live else '模拟'}巡检记录　{directory / 'result.json'}", flush=True)
+        journal.update("preflight" if live else "simulating", nav_backend=backend,
+                       verified_nav_values=args.verified_nav_values)
+        try:
+            handlers = (None, None, None, None) if stop_at_b else observation_handlers(args, journal)
+            if live:
+                confirm_route(route, stop_at_b)
+            journal.update("connecting" if live else "sim_ready")
+            connection = nullcontext()
+            if live:
+                connection = NosRobotClient.connect(map_info) if backend == "nos" else RobotClient.connect()
+            with connection as client:
+                robot = LiveRobot(client, route, args.nav_timeout, journal, map_info, args.verified_nav_values) if live else SimulatedRobot(route)
+                try:
+                    execute_patrol(robot, journal, args.gate, *handlers, stop_at_b=stop_at_b)
+                except (*EXPECTED_ERRORS, KeyboardInterrupt) as error:
+                    save_failure(journal, error, robot if live else None)
+                    raise
+        except (*EXPECTED_ERRORS, KeyboardInterrupt) as error:
+            if journal.data["stage"] not in ("paused", "interrupted"):
+                save_failure(journal, error)
+            raise
+
+
+def pose_command(args):
+    map_info = active_map()
+    with RobotClient.connect() as client:
+        values = client.stable_pose(args.timeout) if args.command == "record" else client.pose(args.timeout)
+    if active_map() != map_info:
+        raise PatrolError("读取位姿期间地图或定位服务发生变化，请重试。")
+    result = dict(zip(POSE_FIELDS, values)) | {"recorded_at": timestamp(), "source": "S10 1.4.2"}
+    if args.command == "record":
+        if args.reverse is not None:
+            result["reverse"] = args.reverse
+        store = RouteStore()
+        store.record(args.route, args.name, result, map_info, args.replace)
+        result.update(point_name=args.name, route_name=args.route, saved_to=str(store.path))
+    print_json(result | {"map_name": map_info[0], "map_id": map_info[1], "frame": "map", "location": 0})
+
+
+def omni_command(args):
+    RUNS.mkdir(exist_ok=True)
+    directory = Path(tempfile.mkdtemp(prefix="omni-", dir=RUNS))
+    print(f"千问联调记录　{directory / 'result.json'}", flush=True)
+    journal = RunJournal(directory, False, "speech" if args.play else "no_playback", None, None, "scene")
+    journal.update("preflight")
+    try:
+        require_program("ffmpeg")
+        image = directory / "observation.jpg"
+        atomic_write(image, args.image.read_bytes())
+        omni = QwenOmni.from_environment()
+        if args.play:
+            check_aos_audio()
+        journal.update("recognizing", image_path=image.name,
+                       qwen_config={"model": QWEN_MODEL, "url": omni.url, "voice": omni.voice})
+        qwen_observation(journal, image, omni.describe, play_aos, args.play)
+        journal.update("completed")
+        print_json(journal.data["observation"])
+    except (*EXPECTED_ERRORS, KeyboardInterrupt) as error:
+        save_failure(journal, error)
+        raise
+
+
+def positive_number(value):
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError("须为大于 0 的有限数值")
+    return number
+
+
+def speech_speed(value):
+    speed = positive_number(value)
+    if not 0.6 <= speed <= 1.4:
+        raise argparse.ArgumentTypeError("语速须在 0.6 到 1.4 倍之间")
+    return speed
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    pose = commands.add_parser("pose", help="只读查询原厂地图位姿")
+    record = commands.add_parser("record", help="停稳后录入 A/B/C/D")
+    for command in (pose, record):
+        command.add_argument("--timeout", type=positive_number, default=8)
+    record.add_argument("name", choices=POINT_NAMES, type=str.upper)
+    record.add_argument("--route", required=True)
+    record.add_argument("--replace", action="store_true")
+    direction = record.add_mutually_exclusive_group()
+    direction.add_argument("--reverse", action="store_true", default=None, help="倒退前往此点")
+    direction.add_argument("--forward", action="store_false", dest="reverse", help="前进前往此点")
+    routes = commands.add_parser("routes", help="按地图列出或迁移路线")
+    route_commands = routes.add_subparsers(dest="route_command", required=True)
+    listing = route_commands.add_parser("list", help="列出当前激活地图的路线")
+    listing.add_argument("--route", help="显示指定路线的点位")
+    migration = route_commands.add_parser("import", help="从旧点位文件迁移，不覆盖现有路线")
+    migration.add_argument("--route", required=True)
+    migration.add_argument("--file", type=Path, default=POINTS_FILE)
+    nav_status = commands.add_parser("nav-status", help="只读查询原厂导航执行状态")
+    nav_status.add_argument("--nav-backend", choices=("aos", "nos"), default="aos")
+    capture = commands.add_parser("capture", help="从 AOS 读取一张 JPG")
+    capture.add_argument("output", type=Path)
+    omni = commands.add_parser("omni", help="无运动联调千问图片输入和音频输出")
+    omni.add_argument("image", type=Path)
+    omni.add_argument("--play", action="store_true", help="收到完整音频后在 AOS 播放")
+    play = commands.add_parser("aos-play", help="在 AOS 单独播放 16 kHz 单声道 WAV")
+    play.add_argument("wav", type=Path)
+    recognize = commands.add_parser("recognize", help="用方舟识别指定 JPG")
+    recognize.add_argument("image", type=Path)
+    announce = commands.add_parser("announce", help="识别一张 JPG 并用离线中文音色读出描述")
+    announce.add_argument("image", type=Path)
+    announce.add_argument("--voice", choices=(*OFFLINE_VOICES, "microsoft"), default=DEFAULT_VOICE,
+                          help="选择音色，默认 zf_001")
+    speech = commands.add_parser("speech", help="让机身读一段文本")
+    speech.add_argument("text")
+    speech.add_argument("--play", required=True, action="store_true", help="实际调用已配置的机身播放程序")
+    speech.add_argument("--voice", choices=OFFLINE_VOICES,
+                        help="选择离线音色。省略时使用已配置的厂家文字接口")
+    for command in (announce, speech):
+        command.add_argument("--speed", type=speech_speed, default=DEFAULT_SPEED,
+                             help="本机离线音色的语速，默认 0.85 倍")
+    run = commands.add_parser("run", help="运行整条巡检流程，默认模拟")
+    run.add_argument("--live", action="store_true", help="在现场启动真实导航")
+    run.add_argument("--route", help="当前地图的路线名，实机必填")
+    run.add_argument("--nav-backend", choices=("aos", "nos"), default="aos",
+                     help="nos 使用导航主机本机服务，需加载 ROS 2 环境")
+    run.add_argument("--stop-at-b", action="store_true", help="单点联调，到 B 并确认停稳后结束")
+    run.add_argument("--verified-nav-values", action="store_true",
+                     help="仅在原厂确认固件回显非零目标编号，并保留编号范围后启用任务归属校验")
+    run.add_argument("--gate", choices=("manual", "speech"), default="speech")
+    run.add_argument("--scene-provider", choices=("qwen", "ark"), default="qwen",
+                     help="画面描述默认使用千问，ark 使用豆包和本机离线语音")
+    run.add_argument("--gauge-name", default="一号压力表")
+    run.add_argument("--nav-timeout", type=positive_number, default=90)
+    for command in (recognize, run):
+        command.add_argument("--vision", choices=("scene", "gauge"), default="scene",
+                             help="默认描述画面，gauge 专门读取压力表")
+        command.add_argument("--max-mpa", type=positive_number, default=1.0)
+    args = parser.parse_args()
+
+    try:
+        if args.command in ("pose", "record"):
+            pose_command(args)
+        elif args.command == "routes":
+            store = RouteStore()
+            if args.route_command == "list":
+                map_info = active_map()
+                print_json(store.select(map_info, args.route) if args.route else store.list_current(map_info))
+            else:
+                route, written = store.import_legacy(args.file, args.route)
+                print_json({"map_name": route["map_name"], "map_id": route["map_id"], "route_name": args.route,
+                            "points": list(route["points"]), "imported": written, "source": str(args.file)})
+        elif args.command == "nav-status":
+            if args.nav_backend == "nos":
+                with NosRobotClient.connect() as client:
+                    print_json(client.diagnostics())
+            else:
+                with RobotClient.connect() as client:
+                    print_json(client.status())
+        elif args.command == "capture":
+            capture_frame(checked_camera_url(), args.output)
+            print(args.output)
+        elif args.command == "omni":
+            omni_command(args)
+        elif args.command == "aos-play":
+            check_wav(args.wav, 16000)
+            request_id = uuid4().hex
+            receipt = play_aos(args.wav.resolve(), request_id)
+            if not isinstance(receipt, dict) or receipt.get("request_id") != request_id or receipt.get("status") != "completed":
+                raise MediaError("AOS 未确认本次音频已经播完。")
+            print_json(receipt)
+        elif args.command == "recognize":
+            vision = ArkVision.from_environment()
+            result = vision.recognize_scene(args.image) if args.vision == "scene" else vision.recognize(args.image, args.max_mpa)
+            print_json(result)
+        elif args.command == "announce":
+            speaker = (MicrosoftOfflineSpeaker.from_environment() if args.voice == "microsoft"
+                       else OfflineSpeaker.from_installation(args.voice, args.speed))
+            result = ArkVision.from_environment().recognize_scene(args.image, objects_only=True)
+            print_json(result)
+            if not result["confirmed"]:
+                raise PatrolError("画面未确认，请换一张清晰的图片。")
+            print_json(speaker.play(result["description"]))
+        elif args.command == "speech":
+            speaker = (OfflineSpeaker.from_installation(args.voice, args.speed) if args.voice
+                       else BodySpeaker.from_environment())
+            print_json(speaker.play(args.text))
+        else:
+            run_patrol(args)
+    except EXPECTED_ERRORS as error:
+        print(f"巡检程序错误　{error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
