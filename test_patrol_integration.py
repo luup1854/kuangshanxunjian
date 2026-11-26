@@ -54,6 +54,10 @@ class Fixture(unittest.TestCase):
 
 
 class QwenPatrolTests(Fixture):
+    def test_text_and_audio_transcript_are_both_preserved(self):
+        result = patrol.OmniResponse(text="第一块表，", transcript="黑色指针约零点二兆帕。")
+        self.assertEqual(result.description, "第一块表，黑色指针约零点二兆帕。")
+
     def run_scene(self, response, play, robot=None):
         route = patrol.simulation_route()
         robot = robot or patrol.SimulatedRobot(route)

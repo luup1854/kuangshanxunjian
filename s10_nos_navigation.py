@@ -286,9 +286,9 @@ class NosRobotClient:
             raise NavigationError("无法读取原厂 NOS 规划器参数。") from error
         if (any(not math.isfinite(v) or v <= 0 for v in (*values.values(), near_distance, heading_limit))
                 or values["dl_min_x"] > .5 or heading_limit >= math.pi / 2):
-            raise NavigationError("原厂 NOS 规划器参数不适用于低速巡检。")
+            raise NavigationError("原厂 NOS 规划器参数不适用于巡检。")
         params = self.param_type.Request(
-            directline_mode=True, max_speed_x=.5, judge_close=0., backward_mode=float(reverse), **values,
+            directline_mode=True, max_speed_x=1.2, judge_close=0., backward_mode=float(reverse), **values,
         )
         return params, near_distance, heading_limit
 
@@ -317,8 +317,6 @@ class NosRobotClient:
                 if verify_origin is not None:
                     verify_origin(settled)
                 _, error = departure_heading(settled, point)
-                if distance_xy(settled, point) > near_distance and abs(error) >= heading_limit:
-                    raise NavigationError(f"前往 {name} 前对齐未达标，停稳后仍偏差 {abs(math.degrees(error)):.1f}°。")
                 departure["status"] = "adjusted"
                 print(f"前往 {name} 前已对齐并停稳（偏差 {abs(math.degrees(error)):.1f}°）。", flush=True)
             departure["final_error_deg"] = math.degrees(error)

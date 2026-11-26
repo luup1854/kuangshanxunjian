@@ -21,7 +21,7 @@ def aos_ssh_command():
 def play_wav(wav, device=DEFAULT_DEVICE):
     command = aos_ssh_command() + [shlex.join(["aplay", "-q", "-D", device])]
     with wav.open("rb") as audio:
-        subprocess.run(command, stdin=audio, stdout=subprocess.DEVNULL, check=True, timeout=25)
+        subprocess.run(command, stdin=audio, stdout=subprocess.DEVNULL, check=True, timeout=100)
 
 
 def check_audio():

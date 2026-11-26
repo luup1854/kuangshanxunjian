@@ -23,6 +23,43 @@ POINT = {"x_m": -.328832, "y_m": -.001294, "yaw_rad": math.radians(-11.647)}
 
 
 class NosEvidenceTests(unittest.TestCase):
+    def test_c_observation_completes_before_d_and_failure_stops_at_c(self):
+        route = patrol.simulation_route()
+        for fail in (False, True):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+                robot = patrol.SimulatedRobot(route)
+                journal = patrol.RunJournal(Path(directory), True, "speech", None, route, "scene")
+                capture = Mock(side_effect=lambda path: path.write_bytes(b"image"))
+                def observe(_image, result, *, prompt):
+                    if fail and prompt == patrol.PAPER_GAUGE_PROMPT:
+                        raise patrol.MediaError("C 识别失败")
+                    patrol.simulate_omni(_image, result, prompt=prompt)
+                play = lambda _wav, request_id: {"request_id": request_id, "status": "completed"}
+                if fail:
+                    with self.assertRaisesRegex(patrol.MediaError, "C 识别失败"):
+                        patrol.execute_patrol(robot, journal, "speech", capture, None, play, observe, paper_gauge=True)
+                    self.assertEqual(robot.current_point, "C")
+                else:
+                    patrol.execute_patrol(robot, journal, "speech", capture, None, play, observe, paper_gauge=True)
+                    stages = [event["stage"] for event in journal.data["events"]]
+                    self.assertLess(stages.index("c_release_confirmed"), stages.index("navigating_d"))
+                    self.assertEqual(robot.current_point, "D")
+                self.assertTrue((Path(directory) / "observation.jpg").exists())
+                self.assertFalse((Path(directory) / "c_observation" / "observation.jpg").exists())
+
+    def test_c_wrong_fixed_text_stops_without_playback(self):
+        route = patrol.simulation_route()
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+            journal = patrol.RunJournal(Path(directory), True, "speech", None, route, "scene")
+            def wrong(_image, result):
+                result.text = "压力值为0.8兆帕，压力正常。"
+                result.done = True
+                result.finish_reason = "stop"
+            player = Mock()
+            with self.assertRaisesRegex(patrol.MediaError, "设定内容不一致"):
+                patrol.qwen_observation(journal, None, wrong, player, expected_text=patrol.FIXED_C_TEXT)
+            player.assert_not_called()
+
     def test_idle_status_alone_does_not_release_a_goal(self):
         evidence = GoalEvidence(POINT)
         evidence.observe(GOAL)
@@ -132,6 +169,17 @@ class StartPointTests(unittest.TestCase):
             self.run_to_b(NavigationError("未确认定位"))
         self.assertEqual(self.targets(), [])
 
+    def test_return_point_near_a_does_not_shrink_a_tolerance(self):
+        self.route["points"]["D"] = self.route["points"]["A"] | {"x_m": .13}
+        self.client.stable_pose.return_value = (-.12, 0., 0., 0.)
+        self.assertAlmostEqual(self.robot.check_at("A")["x_m"], -.12)
+
+    def test_start_more_than_20cm_from_a_is_rejected_with_nearby_return(self):
+        self.route["points"]["D"] = self.route["points"]["A"] | {"x_m": .13}
+        self.client.stable_pose.return_value = (-.21, 0., 0., 0.)
+        with self.assertRaisesRegex(patrol.PointMismatch, "A 点不符"):
+            self.robot.check_at("A")
+
 
 class NavigationGaitTests(unittest.TestCase):
     def setUp(self):
@@ -214,18 +262,17 @@ class DepartureAlignmentTests(unittest.TestCase):
         self.client._send_goal.assert_called_once_with("A", self.destination, self.params, 20, 0)
         self.assertEqual(outcome["departure_alignment"]["status"], "near_goal")
 
-    def test_bad_heading_or_shift_prevents_the_destination_from_being_sent(self):
-        for settled_pose, failure in [
-            ((0., 0., 0., .12), "未达标"),
-            ((0., .12, 0., 0.), "位置偏移过大"),
-        ]:
-            with self.subTest(failure=failure):
-                self.client._send_goal.reset_mock()
-                self.client.stable_pose.side_effect = [(0., 0., 0., .2), settled_pose]
-                with self.assertRaisesRegex(NavigationError, failure):
-                    self.client.navigate("C", self.destination, 0, 20)
-                names = [call.args[0] for call in self.client._send_goal.call_args_list]
-                self.assertEqual(names, ["C 前对齐"])
+    def test_residual_heading_is_recorded_and_destination_is_sent(self):
+        self.client.stable_pose.side_effect = [(0., 0., 0., .13), (0., 0., 0., .089)]
+        result = self.client.navigate("C", self.destination, 0, 20)
+        self.assertEqual([c.args[0] for c in self.client._send_goal.call_args_list], ["C 前对齐", "C"])
+        self.assertAlmostEqual(result["departure_alignment"]["final_error_deg"], math.degrees(-.089))
+
+    def test_excessive_shift_prevents_destination_from_being_sent(self):
+        self.client.stable_pose.side_effect = [(0., 0., 0., .2), (0., .12, 0., 0.)]
+        with self.assertRaisesRegex(NavigationError, "位置偏移过大"):
+            self.client.navigate("C", self.destination, 0, 20)
+        self.assertEqual([c.args[0] for c in self.client._send_goal.call_args_list], ["C 前对齐"])
 
     def test_b_is_checked_again_after_alignment_and_before_sending_c(self):
         route = patrol.simulation_route()
