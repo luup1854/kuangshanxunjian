@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "map_name": "roll_test-20261126-092516",
+  "map_id": 0,
+  "route_name": "GaugeTest",
+  "guard_mpa": 0.1,
+  "gauges": {
+    "B": {
+      "verified": false,
+      "ticks_deg": [
+        225,
+        279,
+        333,
+        27,
+        81,
+        135
+      ],
+      "reference": "gauge_calibration/b-reference.jpg",
+      "reference_sha256": "6cc443c00794db5eac1a4174b08bbce604ef8cc090467b967f188cf59de917d6",
+      "note": "试验角度，非逐表校准；不能用于安全判断"
+    },
+    "D": {
+      "verified": false,
+      "ticks_deg": [
+        225,
+        279,
+        333,
+        27,
+        81,
+        135
+      ],
+      "reference": "gauge_calibration/d-reference.jpg",
+      "reference_sha256": "fcd2ddd4a94af2d1340898afade34f037d134aa9ff883143ed9ae4df9dffa39a",
+      "note": "试验角度，非逐表校准；不能用于安全判断"
+    }
+  }
+}

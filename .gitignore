@@ -4,6 +4,9 @@
 /.qwen-api-key
 /.microsoft-speech-sdk/
 /.offline-tts/
+/.voice/
+/audio_cache/
+/field_media/
 /runs/
 /.waypoints.lock
 /*.mp4

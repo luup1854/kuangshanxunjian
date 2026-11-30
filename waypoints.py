@@ -15,7 +15,7 @@ import tomllib
 
 MAP_ROOT = Path("/var/opt/robot/data/maps")
 POINTS_FILE = Path(__file__).resolve().with_name("waypoints.json")
-POINT_NAMES = ("A", "B", "C", "D")
+POINT_NAMES = ("A", "B", "C", "D", "E")
 POSE_FIELDS = ("x_m", "y_m", "z_m", "yaw_rad")
 STABLE_SECONDS = 0.6
 MIN_SPACING_M = 0.05

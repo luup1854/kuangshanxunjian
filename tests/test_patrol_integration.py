@@ -7,16 +7,18 @@ import io
 import json
 from pathlib import Path
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
+from urllib.error import HTTPError
 
 import patrol
 from inspection_media import MediaError
 from qwen_omni import MODEL, QwenOmni, check_wav, decode_audio
 from route_store import RouteStore
 from s10_navigation import CANCEL_NAVIGATION, HEADER, NAVIGATE, NAV_STATUS, RobotClient, NavigationConnectionError, NavigationError, NavigationTimeout
-from test_patrol import FakeConnection, reply
+from tests.test_patrol import FakeConnection, reply
 from waypoints import WaypointError
 
 
@@ -54,9 +56,24 @@ class Fixture(unittest.TestCase):
 
 
 class QwenPatrolTests(Fixture):
+    def test_qwen_arrearage_is_explained(self):
+        client = QwenOmni("https://example.invalid/chat/completions", "Tina", "test")
+        failure = HTTPError(client.url, 400, "bad request", {}, io.BytesIO(b'{"error":{"code":"Arrearage"}}'))
+        with patch("qwen_omni.request.build_opener") as opener:
+            opener.return_value.open.side_effect = failure
+            with self.assertRaisesRegex(MediaError, "Arrearage"):
+                client.describe(None, patrol.OmniResponse())
+
     def test_text_and_audio_transcript_are_both_preserved(self):
         result = patrol.OmniResponse(text="第一块表，", transcript="黑色指针约零点二兆帕。")
         self.assertEqual(result.description, "第一块表，黑色指针约零点二兆帕。")
+
+    def test_interleaved_text_and_transcript_keep_stream_order(self):
+        stream = sse({"content": "红针"}, {"audio": {"transcript": "无法"}},
+                     {"content": "确认。"}, {"audio": {"data": AUDIO}})
+        result = patrol.OmniResponse()
+        patrol.receive_stream(stream, result, time.monotonic(), time.monotonic() + 10)
+        self.assertEqual(result.description, "红针无法确认。")
 
     def run_scene(self, response, play, robot=None):
         route = patrol.simulation_route()

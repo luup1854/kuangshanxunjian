@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import subprocess
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -8,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 import wave
 
-from inspection_media import DEFAULT_ARK_MODEL, ArkVision, BodySpeaker, MediaError
+from inspection_media import DEFAULT_ARK_MODEL, ArkVision, BodySpeaker, MediaError, capture_frame
 from microsoft_offline_speech import MicrosoftOfflineSpeaker
 from offline_speech import DEFAULT_SPEED, DEFAULT_VOICE, ThrottledOfflineSpeaker
 import patrol
@@ -137,6 +138,25 @@ class PatrolGateTests(unittest.TestCase):
             self.run_route("speech", unavailable, None)
         self.assertEqual(self.robot.current_point, "B")
         self.assertTrue((self.directory / "gauge.jpg").is_file())
+
+
+class CameraRetryTests(unittest.TestCase):
+    def test_timeout_reconnects_once_and_saves_new_image(self):
+        timeout = MediaError("RTSP 取图超时。")
+        timeout.__cause__ = subprocess.TimeoutExpired("ffmpeg", 15)
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+            path = Path(directory) / "frame.jpg"
+            image = SIMULATION_IMAGE.read_bytes()
+            with patch("inspection_media.run_process", side_effect=[timeout, image]) as run:
+                capture_frame("rtsp://example.invalid/video2", path)
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(path.read_bytes(), image)
+
+    def test_non_timeout_error_does_not_retry(self):
+        with tempfile.TemporaryDirectory() as directory, patch("inspection_media.run_process", side_effect=MediaError("取图失败")) as run:
+            with self.assertRaisesRegex(MediaError, "取图失败"):
+                capture_frame("rtsp://example.invalid/video2", Path(directory) / "frame.jpg")
+            self.assertEqual(run.call_count, 1)
 
 
 class ArkTests(unittest.TestCase):

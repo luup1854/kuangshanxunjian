@@ -1,6 +1,10 @@
-# S10 Pro 四点观察巡检
+# S10 Pro 矿山巡检
 
 在 NOS 导航主机 `10.21.33.106` 的 `/home/user/kuangshanxunjian` 运行。Python 3.12 负责录点、调度和保存结果，AOS `10.21.33.103` 提供本体监控协议和相机。取图需要 `ffmpeg`。
+
+当前现场使用五点路线：A 为起点；B、D 用 D435i 相机和 OpenCV 试验性读取电接点压力表；C 默认停稳后等待 2 秒；E 按点位设置倒退。当前路线示例为 `GaugeNew1130`，启动时仍须核对实际激活地图和完整路线。B/D 读数尚未完成现场校准，**不能作为压力安全判断依据**。下文保留了旧四点巡检和单图工具的说明，它们与当前五点流程是不同模式。
+
+项目根目录保留操作入口 `patrol.py`、`waypoints.sh` 和运行模块；`tests/` 存放自动化测试，`field_media/` 存放现场拍摄的图片和视频，`runs/` 存放巡检记录。`routes.json`、`waypoints.json`、`gauge_calibration*.json`、`gauge_calibration/` 和 `audio_cache/` 是现有路线、表盘参考资料或播报缓存，请保留。原先放在根目录的现场图片和视频已移到 `field_media/`，文件名不变。未接入实机的旧实验代码归档于 `/home/user/kuangshanxunjian-retired-20261130/`。
 
 ## 先在 NOS 跑模拟
 
@@ -10,7 +14,7 @@ python3 -B patrol.py run
 python3 -B -m unittest -v
 ```
 
-项目用 A、B、C、D 表示四个点。每轮从 A 起步，B 是唯一观察点。模拟使用交接图、模拟千问流和模拟播放回执，执行真实的流解析和音频转换。每轮的 `runs/` 目录包含原图、模型结果、音频和 `result.json`。`run --gate manual` 可模拟在 B 等 `continue`。
+默认模拟是旧四点模式：从 A 起步，B 是观察点。模拟使用交接图、模拟千问流和模拟播放回执，执行流解析和音频转换；`run --gate manual` 可模拟在 B 等 `continue`。五点模拟命令见下方“D435i 五点读表联调”。每轮结果保存在 `runs/`。
 
 ## 建图和定位
 
@@ -40,7 +44,7 @@ python3 -B patrol.py routes list --route Task3
 python3 -B patrol.py routes import --route Task3 --file waypoints.json
 ```
 
-在新地图或新增路线时，现场人员逐个把狗摆到各站位，停稳后运行对应录点。B 点先转到观察朝向，再等停稳。两个相邻点可以在原地转向，末点可回到起点。向目标点倒退时，在该目标点录入命令中加 `--reverse`。重录点位用 `--replace`，原来已设定的方向会保留，可用 `--forward` 或 `--reverse` 改向。
+在新地图或新增路线时，现场人员逐个把狗摆到各站位，停稳后运行对应录点。B、D 点应对准各自的表盘。两个相邻点可以在原地转向，末点可回到起点。向目标点倒退时，在该目标点录入命令中加 `--reverse`。重录点位用 `--replace`，原来已设定的方向会保留，可用 `--forward` 或 `--reverse` 改向。以下为旧四点路线示例；当前五点路线还需录入 E 点，并按现场返航方向设置 `--reverse`。
 
 ```bash
 ./waypoints.sh pose
@@ -96,7 +100,7 @@ python3 -B patrol.py omni b-camera-check.jpg --play
 现场需要重建授权会话时，可以使用一个新的控制套接字路径。在之后运行播放和巡检的同一终端保留该环境变量。
 
 ```bash
-export S10_AUDIO_SSH_CONTROL_PATH="$HOME/.ssh/s10-audio-site-%C"
+export S10_AUDIO_SSH_CONTROL_PATH="$HOME/.ssh/s10-audio-$(date +%s-%N)-%C"
 ssh -MNf -o StrictHostKeyChecking=yes -o ControlPath="$S10_AUDIO_SSH_CONTROL_PATH" user@10.21.33.103
 python3 -B play_on_aos.py --check
 ```
@@ -140,6 +144,58 @@ python3 -B patrol.py announce observation-test.jpg --voice zf_006 --speed 0.85
 如已取得微软授权，可配置 `S10_MS_VOICE_DIR`、微软发放的完整音色名 `S10_MS_VOICE_NAME` 和 `EMBEDDED_SPEECH_MODEL_LICENSE`，再加 `--voice microsoft` 使用已安装的嵌入式 SDK。识别文字可单独用 `patrol.py recognize` 查看。 [微软嵌入式语音文档](https://learn.microsoft.com/zh-cn/azure/ai-services/speech-service/embedded-speech)
 
 ## 现场运行
+
+### D435i 五点读表联调
+
+`--live-gauges` 使用 D435i 彩色相机：A 停稳后播报“开始矿山巡检”；B、D 停稳后播报“开始识别”，取图、截取表盘并用 OpenCV 估算黑针压力。程序在终端打印候选值并播报正常、异常或无法确认；异常时播完三秒警报再继续。C 默认停稳等待 2 秒，不取图、不调用千问、不播报。D 完成后播报“巡检完毕，准备返航”，E 按路线设置倒退。取图或识别未确认时可能补拍一次，仍失败则播报原因；确认播完并复核位置后继续。导航、播放或位置复核失败时停止。
+
+B/D 表的设定范围为 0.2～0.8 MPa，边界包含在内；当前试验模式对距边界不超过 0.10 MPa 的候选值保留无法确认判断。**OpenCV 使用的角度与参考图尚未完成现场校准，候选值和正常、异常播报不能作为正式压力或安全判断。** 应由操作员用多组现场真实读数核验。`--alarm-at-d` 和 `--paper-gauge-at-c` 的固定内容仅供模拟，实机已禁用。
+
+固定语音存于 `audio_cache/fixed`；`python3 -B speech_cache.py check` 可离线校验。准备或更新缓存使用 `python3 -B speech_cache.py prepare`，需要可用的千问配置。巡检播放已缓存的固定语音不会每次重新生成。若要恢复 C 点拍照、千问自由描述和语音播报，实机命令加 `--enable-c-scene`；该选项会使用千问服务，默认关闭。
+
+无运动模拟：
+
+```bash
+python3 -B patrol.py run --live-gauges --nav-backend nos --scene-provider qwen
+```
+
+现场评估需要正确地图和完整路线、定位状态 0、D435i 彩色设备可读写及 AOS 音频 SSH 会话。仅在启用 C 点识别时才需可用的千问服务。确认狗已起立、处于导航模式、到 A 和整条路线通畅；D 点转向及 E 点倒退需有足够空间。
+
+开机后在同一 NOS 终端先建立新的 AOS 音频会话，输入运动主机密码：
+
+```bash
+cd /home/user/kuangshanxunjian
+source /opt/ros/jazzy/setup.bash
+export S10_AUDIO_SSH_CONTROL_PATH="$HOME/.ssh/s10-patrol-$(date +%s-%N)-%C"
+ssh -MNf -o StrictHostKeyChecking=yes \
+  -o ControlPath="$S10_AUDIO_SSH_CONTROL_PATH" user@10.21.33.103
+```
+
+在同一终端检查播放、相机、地图、定位和路线：
+
+```bash
+python3 -B play_on_aos.py --check
+python3 -B -c 'from d435_gauge_experiment import color_device; print("相机检查通过：", color_device())'
+drmap map list
+./waypoints.sh pose
+./waypoints.sh list --route GaugeNew1130
+```
+
+相机权限可能在重启或重新插拔后失效，设备编号也可能变化。若检查报某个 `/dev/videoN` 无读写权限，在确认它是报错所指的 D435i 彩色设备后，给予当前用户临时权限。例如报的是 `/dev/video15` 时：
+
+```bash
+sudo setfacl -m u:user:rw /dev/video15
+python3 -B -c 'from d435_gauge_experiment import color_device; print("相机检查通过：", color_device())'
+```
+
+各项检查通过后，使用同一终端启动；程序显示地图和路线后，现场确认条件并输入 `START`：
+
+```bash
+python3 -u -B patrol.py run --live --route GaugeNew1130 \
+  --nav-backend nos --scene-provider qwen --live-gauges
+```
+
+语音启动入口仍在联调：目前离线模型能识别测试音频，但机器狗现场真人口令尚未识别成功。可用 `python3 -u -B voice_trigger.py --test` 单独测试，命令不会发送运动指令；连接和麦克风入口核实前，不能认为语音一键巡航已可用。
 
 ### NOS 本机导航联调
 
@@ -190,3 +246,4 @@ python3 -B patrol.py run --live --route Task3 --vision gauge --max-mpa 1
 NOS 实机使用直线导航，纵向速度上限为 1.2 米/秒，并开启原厂停障。遇到 `Ctrl+C`、超时、断线或媒体失败，程序冻结调度，记录取消回执与停稳核验结果。停稳核验使用连续地图位姿和原厂状态。在归属不明、断线或无法核实停稳时，终端提示「停止状态未知，请用 G12 核实或接管」。
 
 原厂 §1.4.5 取消的是当前导航任务，接口无目标参数。§1.4.6 回显目标编号 `Value`。常规命令使用原厂默认 `Value=0`，运动中的任务无法据此区分归属。仅在云深处确认该固件接受并原样回显专用非零目标编号、确认可使用 `0x40000000–0x7FFFFFFF` 范围且现场由本程序独立发起导航时，可加 `--verified-nav-values`。此模式要求原 TLS 会话的状态报告匹配该次目标，才尝试一次取消；随后独立核验停稳。  [原厂软件开发指南 §§1.4.4–1.4.6](https://support.deeprobotics.cn/docs/?lang=zh-CN#/259676015)
+# kuangshanxunjian

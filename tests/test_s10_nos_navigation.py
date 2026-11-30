@@ -9,6 +9,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
+import wave
 from unittest.mock import Mock, patch
 
 import patrol
@@ -23,6 +24,75 @@ POINT = {"x_m": -.328832, "y_m": -.001294, "yaw_rad": math.radians(-11.647)}
 
 
 class NosEvidenceTests(unittest.TestCase):
+    def test_fixed_five_point_preflight_does_not_check_camera(self):
+        args = SimpleNamespace(gate="speech", vision="scene", scene_provider="qwen", live=True, alarm_at_d=True)
+        with tempfile.TemporaryDirectory() as directory:
+            journal = patrol.RunJournal(Path(directory), False, "speech", None, patrol.simulation_route(), "scene")
+            omni = SimpleNamespace(url="https://example.invalid", voice="example", describe=Mock())
+            with patch("patrol.checked_camera_url", side_effect=AssertionError("camera not needed")) as camera, \
+                 patch("patrol.QwenOmni.from_environment", return_value=omni), patch("patrol.check_aos_audio"):
+                capture, _, _, describe = patrol.observation_handlers(args, journal)
+            camera.assert_not_called()
+            self.assertIsNone(capture)
+            self.assertIs(describe, omni.describe)
+
+    def test_five_point_fixed_b_never_uses_camera_and_waits_for_playback(self):
+        route = patrol.simulation_route()
+        route["points"]["E"] = {"x_m": 4., "y_m": 0., "z_m": 0., "yaw_rad": 0., "reverse": True}
+        for fail in (False, True):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+                robot = patrol.SimulatedRobot(route)
+                journal = patrol.RunJournal(Path(directory), True, "speech", None, route, "scene")
+                capture = Mock(side_effect=AssertionError("five-point fixed B must not use camera"))
+                def play(path, request_id):
+                    if fail and robot.current_point == "B":
+                        raise patrol.MediaError("B 播放失败")
+                    return {"request_id": request_id, "status": "completed"}
+                if fail:
+                    with self.assertRaisesRegex(patrol.MediaError, "B 播放失败"):
+                        patrol.execute_patrol(robot, journal, "speech", capture, None, play, patrol.simulate_omni,
+                                              paper_gauge=True, alarm_at_d=True)
+                    self.assertEqual(robot.current_point, "B")
+                    self.assertNotIn("navigating_c", [event["stage"] for event in journal.data["events"]])
+                else:
+                    patrol.execute_patrol(robot, journal, "speech", capture, None, play, patrol.simulate_omni,
+                                          paper_gauge=True, alarm_at_d=True)
+                    stages = [event["stage"] for event in journal.data["events"]]
+                    self.assertLess(stages.index("playback_completed"), stages.index("b_release_confirmed"))
+                    self.assertLess(stages.index("b_release_confirmed"), stages.index("navigating_c"))
+                    self.assertEqual(journal.data["announcement"], patrol.FIXED_B_TEXT)
+                    self.assertEqual(journal.data["announcement_source"], "fixed_test")
+                    self.assertEqual(robot.current_point, "E")
+                capture.assert_not_called()
+
+    def test_d_alarm_completion_releases_e_and_alarm_failure_does_not(self):
+        route = patrol.simulation_route()
+        route["points"]["E"] = {"x_m": 4., "y_m": 0., "z_m": 0., "yaw_rad": 0., "reverse": True}
+        for fail in (False, True):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+                robot = patrol.SimulatedRobot(route)
+                journal = patrol.RunJournal(Path(directory), True, "speech", None, route, "scene")
+                capture = lambda path: path.write_bytes(b"image")
+                def play(path, request_id):
+                    if path.name == "alarm.wav":
+                        with wave.open(str(path), "rb") as audio:
+                            self.assertEqual((audio.getframerate(), audio.getnchannels(), audio.getnframes()), (16000, 1, 48000))
+                        if fail:
+                            raise patrol.MediaError("警报播放失败")
+                    return {"request_id": request_id, "status": "completed"}
+                if fail:
+                    with self.assertRaisesRegex(patrol.MediaError, "警报播放失败"):
+                        patrol.execute_patrol(robot, journal, "speech", capture, None, play, patrol.simulate_omni,
+                                              paper_gauge=True, alarm_at_d=True)
+                    self.assertEqual(robot.current_point, "D")
+                    self.assertNotIn("navigating_e", [e["stage"] for e in journal.data["events"]])
+                else:
+                    patrol.execute_patrol(robot, journal, "speech", capture, None, play, patrol.simulate_omni,
+                                          paper_gauge=True, alarm_at_d=True)
+                    stages = [e["stage"] for e in journal.data["events"]]
+                    self.assertLess(stages.index("d_release_confirmed"), stages.index("navigating_e"))
+                    self.assertEqual(robot.current_point, "E")
+
     def test_c_observation_completes_before_d_and_failure_stops_at_c(self):
         route = patrol.simulation_route()
         for fail in (False, True):

@@ -67,8 +67,8 @@ class RouteStore:
         route = self._read().get((*map_info[:2], name))
         if route is None:
             raise WaypointError(f"当前地图 {map_info[0]}（MapID {map_info[1]}）没有路线 {name!r}，拒绝跨图执行。")
-        if complete and set(route["points"]) != set(POINT_NAMES):
-            raise WaypointError(f"路线 {name!r} 需要在当前地图录齐 A、B、C、D。")
+        if complete and set(route["points"]) not in (set(POINT_NAMES[:4]), set(POINT_NAMES)):
+            raise WaypointError(f"路线 {name!r} 需要在当前地图录齐 A、B、C、D，五点路线还需要 E。")
         return route
 
     def import_legacy(self, source, name):

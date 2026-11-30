@@ -60,12 +60,20 @@ def check_jpeg(data):
         raise MediaError("输入或相机输出缺少 JPG 标记。")
 
 
-def capture_frame(url, output, timeout=15):
-    result = run_process([
+def capture_frame(url, output, timeout=25):
+    command = [
         "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
-        "-rtsp_transport", "tcp", "-i", url, "-map", "0:v:0", "-frames:v", "1",
+        "-rtsp_transport", "tcp", "-analyzeduration", "0", "-probesize", "32768",
+        "-threads", "1", "-i", url, "-map", "0:v:0", "-frames:v", "1",
         "-threads", "1", "-c:v", "mjpeg", "-q:v", "2", "-f", "image2pipe", "pipe:1",
-    ], timeout, "RTSP 取图")
+    ]
+    try:
+        result = run_process(command, timeout, "RTSP 取图")
+    except MediaError as error:
+        if not isinstance(error.__cause__, subprocess.TimeoutExpired):
+            raise
+        print("RTSP 取图超时，重新连接一次相机。", flush=True)
+        result = run_process(command, timeout, "RTSP 取图")
     check_jpeg(result)
     atomic_write(output, result)
 

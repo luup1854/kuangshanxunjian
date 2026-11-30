@@ -77,6 +77,7 @@ def elapsed(start):
 class OmniResponse:
     text: str = ""
     transcript: str = ""
+    ordered_text: list[str] = field(default_factory=list)
     audio_chunks: list[str] = field(default_factory=list)
     first_audio_s: float | None = None
     last_audio_s: float | None = None
@@ -87,10 +88,10 @@ class OmniResponse:
 
     @property
     def description(self):
-        return (self.text + self.transcript).strip()
+        return ("".join(self.ordered_text) if self.ordered_text else self.text + self.transcript).strip()
 
     def save(self, directory):
-        data = {"model": MODEL, "response_id": self.response_id, "text": self.text,
+        data = {"model": MODEL, "response_id": self.response_id, "text": self.text, "description": self.description,
                 "audio_transcript": self.transcript, "finish_reason": self.finish_reason,
                 "stream_done": self.done, "audio_chunks": len(self.audio_chunks)}
         atomic_write(directory / "qwen.json", json.dumps(data, ensure_ascii=False, indent=2).encode())
@@ -132,9 +133,15 @@ def receive_stream(stream, result, started, deadline):
             if choice.get("index", 0) != 0:
                 raise MediaError("千问流包含意外的输出序号。")
             delta = choice.get("delta") or {}
-            result.text += delta.get("content") or ""
+            content = delta.get("content") or ""
+            result.text += content
             audio = delta.get("audio") or {}
-            result.transcript += audio.get("transcript") or ""
+            transcript = audio.get("transcript") or ""
+            result.transcript += transcript
+            if content:
+                result.ordered_text.append(content)
+            if transcript:
+                result.ordered_text.append(transcript)
             if len(result.text) + len(result.transcript) > 8192:
                 raise MediaError("千问文字超过长度限制。")
             chunk = audio.get("data")
@@ -292,14 +299,15 @@ class QwenOmni:
         except error.HTTPError as exc:
             code = None
             with exc:
-                if exc.code == 403:
-                    try:
-                        payload = json.loads(exc.read(4096))
-                        code = (payload.get("error") or payload).get("code")
-                    except (AttributeError, ValueError, OSError, HTTPException):
-                        pass
+                try:
+                    payload = json.loads(exc.read(4096))
+                    code = (payload.get("error") or payload).get("code")
+                except (AttributeError, ValueError, OSError, HTTPException):
+                    pass
             if code == "AccessDenied.Unpurchased":
                 raise MediaError("千问返回 HTTP 403（AccessDenied.Unpurchased）。请用该密钥所属账号开通千问 AI 平台服务。") from exc
+            if code == "Arrearage":
+                raise MediaError("千问返回 Arrearage：账号可能欠费或状态异常，请检查账号余额和服务状态。") from exc
             raise MediaError(f"千问请求返回 HTTP {exc.code}。请核对 API 地址、业务空间和模型权限。") from exc
         except (error.URLError, OSError, HTTPException) as exc:
             if result.audio_chunks:
