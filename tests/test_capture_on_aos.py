@@ -1,4 +1,5 @@
 import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -36,6 +37,23 @@ class CaptureOnAosTests(unittest.TestCase):
             capture_on_aos.open_capture()
         self.assertIs(popen.call_args.kwargs['stdout'], subprocess.PIPE)
         self.assertIs(popen.call_args.kwargs['stdin'], subprocess.DEVNULL)
+
+    def test_shared_command_reads_vendor_stream_without_opening_alsa(self):
+        command = capture_on_aos.shared_capture_command()[-1]
+        self.assertIn('shmsrc', command)
+        self.assertIn('/dev/shm/media/shm_audio_sock', command)
+        self.assertNotIn('arecord', command)
+
+    def test_shared_probe_counts_bytes_without_saving_them(self):
+        command = [sys.executable, '-c', 'import os,time; os.write(1,b"test"); time.sleep(3)']
+        self.assertEqual(capture_on_aos.probe_shared(1, command=command),
+                         {'seconds': 1, 'received_bytes': 4})
+
+    def test_shared_probe_reports_no_audio_and_detects_eof(self):
+        command = [sys.executable, '-c', 'import time; time.sleep(3)']
+        self.assertEqual(capture_on_aos.probe_shared(1, command=command)['received_bytes'], 0)
+        with self.assertRaisesRegex(RuntimeError, '连接已结束'):
+            capture_on_aos.probe_shared(1, command=[sys.executable, '-c', 'pass'])
 
 
 if __name__ == '__main__':

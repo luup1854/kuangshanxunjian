@@ -208,7 +208,7 @@ def run_three_gauge_patrol(robot, observe, speak_fixed, speak_scene, speak_issue
                     if value is None:
                         print(f"{current} 点 OpenCV 未得到候选压力；无法确认：{reason}", flush=True)
                     else:
-                        print(f"{current} 点 OpenCV 候选压力：{value} MPa（未经校准）；无法确认：{reason}", flush=True)
+                        print(f"{current} 点 OpenCV 候选压力：{value} MPa；无法确认：{reason}", flush=True)
                     diagnostics = getattr(error, 'needle_diagnostics', None)
                     if isinstance(diagnostics, dict):
                         peaks = diagnostics.get('ranked_peaks')
@@ -242,7 +242,7 @@ def run_three_gauge_patrol(robot, observe, speak_fixed, speak_scene, speak_issue
             observations[current] = result
             if result.get("source") == "opencv_estimate":
                 label = "正常" if normal else "异常"
-                print(f"{current} 点 OpenCV 候选压力：{result['value']} MPa；判断：{label}（未经校准）", flush=True)
+                print(f"{current} 点 OpenCV 候选压力：{result['value']} MPa；判断：{label}", flush=True)
             record("observation_ready", point=current, observation=result, estimated_normal=normal)
             stage = "播报"
             if current == "C":
