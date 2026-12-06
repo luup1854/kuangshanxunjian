@@ -326,6 +326,25 @@ class DepartureAlignmentTests(unittest.TestCase):
         self.assertEqual(align[2].backward_mode, 0.)
         self.assertEqual(move[2].backward_mode, 1.)
 
+    def test_reverse_e_sends_one_reverse_goal_even_with_large_heading_difference(self):
+        self.params.backward_mode = 1.
+        self.client.stable_pose.return_value = (2., 0., 0., math.pi / 2)
+        goal = self.destination | {"x_m": 0., "reverse": True}
+        verify = Mock()
+        result = self.client.navigate("E", goal, 0, 20, verify_origin=verify)
+        verify.assert_called_once()
+        self.client._send_goal.assert_called_once_with("E", goal, self.params, 20, 0)
+        self.assertEqual(self.params.backward_mode, 1.)
+        self.assertEqual(result["departure_alignment"]["status"], "vendor_planner")
+
+    def test_reverse_e_still_refuses_if_origin_verification_fails(self):
+        self.client.stable_pose.return_value = (2., 0., 0., math.pi / 2)
+        goal = self.destination | {"x_m": 0., "reverse": True}
+        with self.assertRaisesRegex(NavigationError, "起点不符"):
+            self.client.navigate("E", goal, 0, 20,
+                                 verify_origin=Mock(side_effect=NavigationError("起点不符")))
+        self.client._send_goal.assert_not_called()
+
     def test_nearby_target_can_use_vendor_final_position_adjustment_directly(self):
         self.client.stable_pose.return_value = (1.8, 0., 0., math.pi / 2)
         outcome = self.client.navigate("A", self.destination, 0, 20)

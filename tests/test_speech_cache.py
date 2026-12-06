@@ -73,6 +73,7 @@ class SpeechCacheTests(unittest.TestCase):
         self.assertEqual(len(set(SPEECH_TEXTS.values())), len(SPEECH_TEXTS))
         self.assertIn('c_normal', SPEECH_TEXTS)
         self.assertIn('c_abnormal', SPEECH_TEXTS)
+        self.assertEqual(SPEECH_TEXTS['voice_ack'], '能源小矿收到。')
 
     def test_failure_messages_are_cached_and_reused_without_network(self):
         keys = ('camera_failed', 'gauge_unclear', 'cloud_failed', 'scene_failed')

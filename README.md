@@ -6,6 +6,16 @@
 
 项目根目录保留操作入口 `patrol.py`、`waypoints.sh` 和运行模块；`tests/` 存放自动化测试，`field_media/` 存放现场拍摄的图片和视频，`runs/` 存放巡检记录。`routes.json`、`waypoints.json`、`gauge_calibration*.json`、`gauge_calibration/` 和 `audio_cache/` 是现有路线、表盘参考资料或播报缓存，请保留。原先放在根目录的现场图片和视频已移到 `field_media/`，文件名不变。未接入实机的旧实验代码归档于 `/home/user/kuangshanxunjian-retired-20261130/`。
 
+## 代码分工
+
+- `patrol.py` 和 `three_gauge_patrol.py` 负责入口、现场检查和 A～E 巡检顺序。
+- `waypoints.py`、`route_store.py` 和 `s10_nos_navigation.py` 负责录点、路线和 NOS 导航。
+- `g12_android/`、`g12_voice.py`、`g12_audio.py` 负责 G12 按 A 键录音、传输和本地口令识别。
+- `d435_camera.py`、`d435_inspection.py`、`gauge_cv_runtime.py`、`gauge_needle.py` 负责取图、裁剪和表盘指针分析。
+- `speech_cache.py`、`play_on_aos.py` 负责本地固定语音和运动主机播放；`qwen_omni.py` 用于按需生成语音及可选画面描述。
+
+G12 语音启动使用 `--voice-trigger`；旧命令中附带的 `--voice-g12-a-key` 仍可使用。默认不带语音参数时保留终端输入 `START` 的方式。
+
 ## 先在 NOS 跑模拟
 
 ```bash
@@ -175,7 +185,7 @@ ssh -MNf -o StrictHostKeyChecking=yes \
 
 ```bash
 python3 -B play_on_aos.py --check
-python3 -B -c 'from d435_gauge_experiment import color_device; print("相机检查通过：", color_device())'
+python3 -B -c 'from d435_camera import color_device; print("相机检查通过：", color_device())'
 drmap map list
 ./waypoints.sh pose
 ./waypoints.sh list --route GaugeNew1130
@@ -185,7 +195,7 @@ drmap map list
 
 ```bash
 sudo setfacl -m u:user:rw /dev/video15
-python3 -B -c 'from d435_gauge_experiment import color_device; print("相机检查通过：", color_device())'
+python3 -B -c 'from d435_camera import color_device; print("相机检查通过：", color_device())'
 ```
 
 各项检查通过后，使用同一终端启动；程序显示地图和路线后，现场确认条件并输入 `START`：
@@ -195,19 +205,23 @@ python3 -u -B patrol.py run --live --route GaugeNew1130 \
   --nav-backend nos --scene-provider qwen --live-gauges
 ```
 
-语音启动入口仍在联调：目前离线模型能识别测试音频，但机器狗现场真人口令尚未识别成功。可用 `python3 -u -B voice_trigger.py --test` 单独测试，命令不会发送运动指令；连接和麦克风入口核实前，不能认为语音一键巡航已可用。
+没有 D435i 时可使用历史照片联调运动和读表流程。此模式 B/C/D 的读数、播报和警报来自指定旧图，不能代表实时现场压力；运动仍是真机运动。历史目录须包含 `observation_b/original.jpg`、`observation_c/original.jpg` 和 `observation_d/original.jpg`，结果记录和每个观察结果会标记历史图片来源。将照片目录传给 `--historical-images DIR`，前置检查将检查照片和音频，不检查相机。例如使用 `runs/historical-fivepoint-z9_1gze_`。若启用 G12 语音启动，仍需先完成下方静止识别测试，确认地图、定位和路径。
 
-麦克风阵列的直接录音入口已被打开。建立上述 AOS SSH 会话后，可用 `python3 -u -B capture_on_aos.py --probe-shared` 检查原厂共享音频 8 秒内有没有数据；检查不保存声音、不启动巡航，也不会更改原厂设置。`received_bytes: 0` 表示没有收到音频，并不能据此断定具体故障。原厂共享流识别可单独试用 `python3 -u -B voice_trigger.py --test --source vendor-shared`，按 16 kHz、单声道、16 位格式试验，最多监听 30 秒，不会启动巡航；该格式和真人识别仍需现场验证，不能用于实机语音启动。2026-12-01 原厂 Voice 开关临时启用后能收到共享数据，但原厂日志报告配置保存失败，重启后状态未验证。不要将目前的候选录音接口当作已验证的麦克风阵列。
+G12 语音启动使用手柄上的「G12 巡检录音」应用。应用保持前台并允许麦克风后，在 NOS 加载 ROS 环境，执行下面的静止测试；看到手柄连接就绪后按实体 A 键，再对手柄说“开始矿山巡检”或“开始巡检”。该命令只识别，不会启动巡检：
 
-语音测试收到音频流后，会通过 AOS 扬声器播放一声很短的低音量提示，再显示“正在监听”；请在提示音结束且看到提示后说口令。程序会跳过提示音和短暂回声。如果提示音播放失败，测试仍继续并在终端提示；可加 `--no-beep` 关闭提示音。提示音仅接入 `--test`，不改变实机巡航的语音启动行为。
+```bash
+cd /home/user/kuangshanxunjian
+source /opt/ros/jazzy/setup.bash
+python3 -u -B g12_voice.py --a-key
+```
 
-为绕过原厂 Voice 配置写入失败，NOS 安装了用户级 `s10-voice-enable.service`，并为当前用户开启 linger：NOS 开机后尝试通过原厂 `/AUDIO/CONFIG` 开启语音输入，等待 `/AUDIO/CONFIG_STATUS` 回执；原厂服务尚未出现时会重试。服务只处理音频开关，不启动巡航，但会在 NOS 开机时主动开启麦克风采集。可用 `systemctl --user status s10-voice-enable.service` 和 `journalctl --user -u s10-voice-enable.service -n 20` 查看状态；不再需要自动开启时运行 `systemctl --user disable --now s10-voice-enable.service`。此措施不修复原厂配置文件写入错误，当前仅验证了手动启动及回执，尚未执行重启验收；如果 AOS 单独重启而 NOS 没有重启，需重新启动该服务。
+识别在 NOS 本地完成。手柄连接依赖本机 `~/.local/state/s10-g12-voice/` 的既有证书和设备配对信息、G12 上已安装的对应应用，以及 `/GAMEPAD_KEY` 话题。机身播放确认音仍需有效 AOS SSH 连接。确认静止测试通过、D435i、地图和路线准备好后，实机命令在原五点巡检参数后加 `--voice-trigger --voice-g12-a-key`。程序展示路线后须输入 `ARM` 进入待命，按 A 键说出口令，识别成功后复核地图和路线，播放本地千问缓存“能源小矿收到”，确认播完后去 A 点，再播报“开始矿山巡检”。测试应用 APK 放在本机 `.voice/g12_android/`，包含设备配对信息，不应上传到 Git。
 
 ### NOS 本机导航联调
 
 本机导航用原厂规划器接收目标点，按录点设置前进或倒退。请用 G12 切到导航模式，确认机器人已起立停稳、当前位置到 A 的直线路径通畅，再输入一次 `START`。程序在首次发点前自动设置导航平地步态，并核对机身回报。机器人偏离 A 的位置或朝向时，程序先发 A 点并确认到达停稳，再发 B。已经满足 A 点条件时，程序直接发 B。首次现场联调用 `--stop-at-b` 验证到 B 后结束。
 
-沿直线去下一个点时，程序根据停稳后的实际位置计算出发朝向。偏差达到原厂的低速转向阈值（当前为 3°）时，先通过原厂规划器在当前位置对齐，确认停稳后记录剩余偏差并发目标。倒退段车头朝向与行进方向相反。已进入目标附近的微调区域时直接由原厂规划器对位。B 点仍在播完且复核位置后才开始对齐去 C 的朝向。
+沿直线去下一个点时，程序根据停稳后的实际位置计算出发朝向。偏差达到原厂的低速转向阈值（当前为 3°）时，先通过原厂规划器在当前位置对齐，确认停稳后记录剩余偏差并发目标。倒退返航 E 点直接发送倒退目标，由原厂规划器处理转向和行驶；需在现场留出转向和倒退空间。已进入目标附近的微调区域时直接由原厂规划器对位。B 点仍在播完且复核位置后才开始对齐去 C 的朝向。
 
 ```bash
 cd /home/user/kuangshanxunjian

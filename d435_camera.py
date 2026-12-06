@@ -1,21 +1,11 @@
-"""Experimental single-gauge capture and unverified Qwen black-needle reading.
+"""Find the D435i color camera and capture a verified full-resolution frame."""
 
-No navigation or playback.  Each run retains the original photograph even if
-the crop or recognition fails.  The selected circle and numeric candidate must
-be reviewed by a person; colour-contact setpoints are not operating limits.
-"""
-import argparse
-import json
 import os
 from pathlib import Path
 import re
 import subprocess
 
 import cv2
-
-from gauge_color_views import color_views
-from gauge_qwen_experiment import query_one
-from qwen_omni import QwenOmni
 
 CAMERA_SERIAL = '263423068123'
 # by-id index numbers can collide between the D435i depth and colour interfaces.
@@ -119,78 +109,3 @@ def capture(output, device=DEFAULT_DEVICE):
     output.write_bytes(result.stdout)
     return {'device': device, 'before_capture': controls_before,
             'after_capture': read_camera_controls(device)}
-
-
-def left_gauge(image):
-    """Select left of strongest matching pair; a heuristic, never a confirmation."""
-    if image is None or image.ndim != 3:
-        raise ValueError('无法读取彩色原图')
-    height, width = image.shape[:2]
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    gray = cv2.GaussianBlur(gray, (9, 9), 2)
-    found = cv2.HoughCircles(gray, cv2.HOUGH_GRADIENT, dp=1.3, minDist=100,
-                             param1=100, param2=55, minRadius=40, maxRadius=200)
-    if found is None or len(found[0]) < 2:
-        raise ValueError('无法找到两块完整表盘，请检查图像')
-    # Do not search for a convenient pair among weak detections: if the two
-    # strongest circles do not resemble the two gauges, fail closed.
-    circles = [tuple(int(round(v)) for v in c) for c in found[0][:2]]
-    (x1, y1, r1), (x2, y2, r2) = circles
-    if not (0.7 <= r1 / r2 <= 1.4 and abs(y1-y2) <= max(r1,r2)
-            and abs(x1-x2) >= max(r1,r2)):
-        raise ValueError('前两个圆形目标不符合双表布局，无法选择左表')
-    for x0, y0, radius in circles:
-        if x0-radius < 0 or y0-radius < 0 or x0+radius > width or y0+radius > height:
-            raise ValueError('候选表盘不完整，无法安全区分左右表')
-    x, y, r = min(circles, key=lambda c: c[0])
-    margin = int(r * 1.12)
-    if x-margin < 0 or y-margin < 0 or x+margin > width or y+margin > height:
-        raise ValueError('左侧候选表盘贴近画面边缘或不完整')
-    crop = image[y-margin:y+margin, x-margin:x+margin]
-    return crop, {'center_x': x, 'center_y': y, 'radius_px': r, 'crop_margin_px': margin,
-                  'warning': '自动圆形定位为启发式，需人工确认选中正确完整的压力表'}
-
-
-def main():
-    parser = argparse.ArgumentParser(description='D435i 黑针读数试验，不确认读数、不驱动机器狗。')
-    parser.add_argument('output_dir', type=Path, help='保存结果的新目录')
-    source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument('--capture', action='store_true', help='从 D435i 彩色设备抓一张新图')
-    source.add_argument('--image', type=Path, help='使用已有的测试照片')
-    parser.add_argument('--device', default=DEFAULT_DEVICE, help='D435i 彩色 V4L2 设备')
-    args = parser.parse_args()
-    args.output_dir.mkdir(parents=True, mode=0o700, exist_ok=False)
-    result = {'status': 'failed', 'confirmed': False, 'stage': 'capture' if args.capture else 'load',
-              'notice': '实验候选，模型和表盘定位均未验证，不可作为实际压力或正常状态。'}
-    try:
-        photo = args.output_dir / 'original.jpg'
-        if args.capture:
-            capture(photo, args.device)
-        else:
-            photo.write_bytes(args.image.read_bytes())
-        result['original'] = photo.name
-        result['stage'] = 'crop'
-        image = cv2.imread(str(photo), cv2.IMREAD_COLOR)
-        crop, geometry = left_gauge(image)
-        result['crop_geometry'] = geometry
-        crop_path, black_path = args.output_dir/'left.jpg', args.output_dir/'black.jpg'
-        if not cv2.imwrite(str(crop_path), crop, [cv2.IMWRITE_JPEG_QUALITY, 96]):
-            raise RuntimeError('无法保存左表图片')
-        views, _ = color_views(crop)
-        if not cv2.imwrite(str(black_path), views['black'], [cv2.IMWRITE_JPEG_QUALITY, 96]):
-            raise RuntimeError('无法保存黑针辅助图')
-        result['stage'] = 'recognition'
-        observation = query_one(QwenOmni.from_environment(), crop_path, black_path, 'black', fixed_contacts=True)
-        result['model'] = observation
-        result['status'] = 'candidate_unverified' if observation['status'] == 'candidate' else 'unreadable'
-        result['stage'] = 'completed'
-    except Exception as exc:
-        result['error'] = str(exc)
-    finally:
-        (args.output_dir/'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
-    print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 0 if result['status'] == 'candidate_unverified' else 1
-
-
-if __name__ == '__main__':
-    raise SystemExit(main())

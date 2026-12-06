@@ -298,6 +298,12 @@ class NosRobotClient:
         if verify_origin is not None:
             verify_origin(stopped)
         params, near_distance, heading_limit = self._parameters(point.get("reverse", False))
+        if name == "E" and point.get("reverse", False):
+            # Let the vendor planner handle the departure heading and reverse
+            # travel as one task instead of sending an extra in-place goal.
+            print("前往 E：直接下发倒退目标，由原厂规划器处理转向和行驶。", flush=True)
+            result = self._send_goal(name, point, params, timeout, value)
+            return result | {"departure_alignment": {"status": "vendor_planner"}}
         departure = {"status": "near_goal"}
         if distance_xy(stopped, point) > near_distance:
             heading, error = departure_heading(stopped, point)

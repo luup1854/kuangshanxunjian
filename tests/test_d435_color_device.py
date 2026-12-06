@@ -7,7 +7,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from d435_gauge_experiment import capture, color_device, configure_camera
+from d435_camera import capture, color_device, configure_camera
 
 
 SERIAL = '263423068123'
@@ -31,14 +31,14 @@ class ColorDeviceTests(unittest.TestCase):
     def test_detects_color_capture_not_depth_or_metadata(self):
         nodes = [Path(f'/sys/class/video4linux/video{i}') for i in (11, 15, 16)]
         with patch('pathlib.Path.glob', return_value=nodes), patch('os.access', return_value=True), \
-             patch('d435_gauge_experiment.subprocess.run', side_effect=self.udev):
+             patch('d435_camera.subprocess.run', side_effect=self.udev):
             self.assertEqual(color_device(), '/dev/video15')
 
     def test_wrong_depth_device_and_permission_denied_fail(self):
-        with patch('d435_gauge_experiment.subprocess.run', side_effect=self.udev), patch('os.access', return_value=True):
+        with patch('d435_camera.subprocess.run', side_effect=self.udev), patch('os.access', return_value=True):
             with self.assertRaisesRegex(RuntimeError, '彩色采集设备'):
                 color_device('/dev/video11')
-        with patch('d435_gauge_experiment.subprocess.run', side_effect=self.udev), patch('os.access', return_value=False):
+        with patch('d435_camera.subprocess.run', side_effect=self.udev), patch('os.access', return_value=False):
             with self.assertRaisesRegex(RuntimeError, '无读写权限'):
                 color_device('/dev/video15')
 
@@ -47,7 +47,7 @@ class ColorDeviceTests(unittest.TestCase):
             if args[0] == 'v4l2-ctl':
                 return subprocess.CompletedProcess(args, 0, "[0]: 'Z16 ' (16-bit Depth)\n", '')
             return self.udev(args, **kwargs)
-        with patch('d435_gauge_experiment.subprocess.run', side_effect=run), patch('os.access', return_value=True):
+        with patch('d435_camera.subprocess.run', side_effect=run), patch('os.access', return_value=True):
             with self.assertRaisesRegex(RuntimeError, '不支持 YUYV'):
                 color_device('/dev/video15')
 
@@ -56,9 +56,9 @@ class ColorDeviceTests(unittest.TestCase):
         self.assertTrue(encoded)
         run_result = subprocess.CompletedProcess([], 0, jpg.tobytes(), b'Stream #0:0: Video: rawvideo, gray16le, 1280x720')
         with tempfile.TemporaryDirectory() as directory, \
-             patch('d435_gauge_experiment.color_device', return_value='/dev/video15'), \
-             patch('d435_gauge_experiment.configure_camera', return_value={}), \
-             patch('d435_gauge_experiment.subprocess.run', return_value=run_result):
+             patch('d435_camera.color_device', return_value='/dev/video15'), \
+             patch('d435_camera.configure_camera', return_value={}), \
+             patch('d435_camera.subprocess.run', return_value=run_result):
             with self.assertRaisesRegex(RuntimeError, '实际采集格式'):
                 capture(Path(directory) / 'photo.jpg')
             self.assertFalse((Path(directory) / 'photo.jpg').exists())
@@ -74,7 +74,7 @@ class ColorDeviceTests(unittest.TestCase):
                 self.assertNotIn('gain=', args[3])
                 self.assertIn('exposure_auto=3', args[3])
             return subprocess.CompletedProcess(args, 0, reply, '')
-        with patch('d435_gauge_experiment.subprocess.run', side_effect=run):
+        with patch('d435_camera.subprocess.run', side_effect=run):
             self.assertEqual(configure_camera('/dev/video15'), controls)
 
     def test_missing_or_mismatched_control_receipt_stops_before_capture(self):
@@ -83,8 +83,8 @@ class ColorDeviceTests(unittest.TestCase):
                       'contrast: 50\nsaturation: 64\ngamma: 300\nsharpness: 50\n'
                       'gain: 42\nexposure_absolute: 166\nwhite_balance_temperature: 4600\n'):
             with self.subTest(reply=reply), tempfile.TemporaryDirectory() as directory, \
-                 patch('d435_gauge_experiment.color_device', return_value='/dev/video15'), \
-                 patch('d435_gauge_experiment.subprocess.run', return_value=subprocess.CompletedProcess([], 0, reply, '')) as run:
+                 patch('d435_camera.color_device', return_value='/dev/video15'), \
+                 patch('d435_camera.subprocess.run', return_value=subprocess.CompletedProcess([], 0, reply, '')) as run:
                 with self.assertRaises(RuntimeError):
                     capture(Path(directory) / 'photo.jpg')
                 self.assertEqual(run.call_count, 2)

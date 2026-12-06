@@ -8,9 +8,9 @@ from time import monotonic
 import cv2
 import numpy as np
 
-from d435_gauge_experiment import DEFAULT_DEVICE, capture
+from d435_camera import DEFAULT_DEVICE, capture
 from gauge_cv_runtime import evaluate
-from opencv_black_needle_experiment import NeedleUncertain
+from gauge_needle import NeedleUncertain
 from inspection_media import MediaError, atomic_write, check_jpeg
 from qwen_omni import QwenOmni
 from qwen_text import TextResponse, describe_image
@@ -263,7 +263,8 @@ def single_gauge(image, *, allow_gray=False):
     }
 
 
-def observe(point, output_dir, *, device=DEFAULT_DEVICE, client=None, calibration_context=None, c_gauge=False):
+def observe(point, output_dir, *, device=DEFAULT_DEVICE, client=None, calibration_context=None, c_gauge=False,
+            historical_image=None):
     """Capture and observe B/C/D. Never promotes model estimates to verified values.
 
     Each call retains its original image. B/D use OpenCV. C can use OpenCV
@@ -285,9 +286,17 @@ def observe(point, output_dir, *, device=DEFAULT_DEVICE, client=None, calibratio
     try:
         capture_started = monotonic()
         try:
-            controls = capture(original, device)
-            if controls is not None:
-                result['camera_controls'] = controls
+            if historical_image is not None:
+                original_data = Path(historical_image).read_bytes()
+                check_jpeg(original_data)
+                atomic_write(original, original_data)
+                result['image_source'] = 'historical_photo'
+                result['historical_image_path'] = str(Path(historical_image).resolve())
+            else:
+                controls = capture(original, device)
+                if controls is not None:
+                    result['camera_controls'] = controls
+                result['image_source'] = 'd435i_live'
         except RuntimeError as exc:
             raise ObservationError(str(exc)) from exc
         finally:

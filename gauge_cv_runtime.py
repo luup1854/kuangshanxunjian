@@ -8,7 +8,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from opencv_black_needle_experiment import NeedleUncertain, _steps, estimate
+from gauge_needle import NeedleUncertain, _steps, estimate
 
 CALIBRATION_FILE = Path(__file__).resolve().parent / 'gauge_calibration.json'
 # Experimental visual similarity cutoff, not a probability or accuracy rate.

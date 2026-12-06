@@ -78,8 +78,24 @@ class D435InspectionTests(unittest.TestCase):
         self.assertTrue((self.root/'gauge.jpg').exists())
         self.text_query.assert_not_called()
 
+    def test_historical_photo_is_preserved_without_using_camera(self):
+        source = self.root / 'source.jpg'
+        source.write_bytes(self.image_bytes)
+        target = self.root / 'output'
+        candidate = {'status': 'candidate_unverified', 'confirmed': False, 'checks_passed': True,
+                     'source': 'opencv_estimate', 'value': 0.45, 'unit': 'MPa',
+                     'pressure_state': 'normal', 'calibration_verified': False, 'guard_mpa': 0.1}
+        with patch('d435_inspection.capture', side_effect=AssertionError('camera must not be opened')), \
+             patch('d435_inspection.single_gauge', return_value=(self.image, {})), \
+             patch('d435_inspection.evaluate', return_value=candidate):
+            result = observe('B', target, historical_image=source)
+        self.assertEqual((target / 'original.jpg').read_bytes(), self.image_bytes)
+        self.assertEqual(result['image_source'], 'historical_photo')
+        self.assertEqual(result['historical_image_path'], str(source.resolve()))
+        self.assertEqual(json.loads((target / 'observation.json').read_text())['image_source'], 'historical_photo')
+
     def test_uncertain_opencv_retains_image_and_no_qwen(self):
-        from opencv_black_needle_experiment import NeedleUncertain
+        from gauge_needle import NeedleUncertain
         with patch('d435_inspection.capture', side_effect=self.capture), \
              patch('d435_inspection.single_gauge', return_value=(self.image, {})), \
              patch('d435_inspection.evaluate', side_effect=NeedleUncertain('指针重合')):

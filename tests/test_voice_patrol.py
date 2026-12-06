@@ -11,6 +11,8 @@ from unittest.mock import patch
 
 import patrol
 
+PLAY_VOICE_ACKNOWLEDGEMENT = patrol.play_voice_acknowledgement
+
 
 def args(**overrides):
     data = dict(live=True, nav_backend='nos', stop_at_b=False, alarm_at_d=False,
@@ -42,7 +44,9 @@ class VoicePatrolTests(unittest.TestCase):
                         patch('patrol.NosRobotClient.connect'),
                         patch('patrol.LiveRobot'),
                         patch('three_gauge_patrol.run_three_gauge_patrol'),
-                        patch('gauge_cv_runtime.validate_c_calibration')]
+                        patch('gauge_cv_runtime.validate_c_calibration'),
+                        patch('patrol.play_voice_acknowledgement'),
+                        patch('speech_cache.get_cached', return_value=Path('voice-ack.wav'))]
         self.mocks = [p.start() for p in self.patches]
         self.addCleanup(lambda: [p.stop() for p in reversed(self.patches)])
         self.store = self.mocks[2].return_value
@@ -57,9 +61,9 @@ class VoicePatrolTests(unittest.TestCase):
             return patrol.run_patrol(args())
 
     def test_only_true_runs_once_and_rechecks_route_and_hardware(self):
-        with patch('patrol.wait_for_voice_start', return_value=True) as voice:
+        with patch('patrol.confirm_g12_voice') as voice:
             self.call()
-        voice.assert_called_once_with()
+        voice.assert_called_once_with(self.original)
         self.assertEqual(self.store.select.call_count, 2)
         self.assertEqual(self.mocks[3].call_count, 2)
         self.connect.assert_called_once_with(self.map_info)
@@ -69,7 +73,8 @@ class VoicePatrolTests(unittest.TestCase):
         for outcome in (False, 1, RuntimeError('microphone EOF')):
             with self.subTest(outcome=outcome):
                 self.connect.reset_mock()
-                with patch('patrol.wait_for_voice_start', side_effect=outcome if isinstance(outcome, Exception) else None,
+                with patch('builtins.input', return_value='ARM'), \
+                     patch('g12_voice.wait_for_g12', side_effect=outcome if isinstance(outcome, Exception) else None,
                            return_value=outcome), self.assertRaises(patrol.PatrolError):
                     self.call()
                 self.connect.assert_not_called()
@@ -77,7 +82,7 @@ class VoicePatrolTests(unittest.TestCase):
 
     def test_changed_map_after_trigger_refuses_before_connection(self):
         self.mocks[1].side_effect = [self.map_info, ('another-map', 0)]
-        with patch('patrol.wait_for_voice_start', return_value=True), self.assertRaisesRegex(patrol.PatrolError, '地图发生变化'):
+        with patch('patrol.confirm_g12_voice'), self.assertRaisesRegex(patrol.PatrolError, '地图发生变化'):
             self.call()
         self.connect.assert_not_called()
         self.execute.assert_not_called()
@@ -86,20 +91,20 @@ class VoicePatrolTests(unittest.TestCase):
         changed = copy.deepcopy(self.original)
         changed['points']['B']['x_m'] += 1
         self.store.select.side_effect = [self.original, changed]
-        with patch('patrol.wait_for_voice_start', return_value=True), self.assertRaisesRegex(patrol.PatrolError, '路线发生变化'):
+        with patch('patrol.confirm_g12_voice'), self.assertRaisesRegex(patrol.PatrolError, '路线发生变化'):
             self.call()
         self.connect.assert_not_called()
         self.execute.assert_not_called()
 
     def test_preflight_fails_after_trigger_before_connection(self):
         self.mocks[3].side_effect = [(None,)*5, patrol.MediaError('音频断开')]
-        with patch('patrol.wait_for_voice_start', return_value=True), self.assertRaisesRegex(patrol.MediaError, '音频断开'):
+        with patch('patrol.confirm_g12_voice'), self.assertRaisesRegex(patrol.MediaError, '音频断开'):
             self.call()
         self.connect.assert_not_called()
         self.execute.assert_not_called()
 
     def test_interrupt_releases_lock_and_does_not_connect(self):
-        with patch('patrol.wait_for_voice_start', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+        with patch('patrol.confirm_g12_voice', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             self.call()
         self.connect.assert_not_called()
         self.execute.assert_not_called()
@@ -108,13 +113,13 @@ class VoicePatrolTests(unittest.TestCase):
             fcntl.flock(handle, fcntl.LOCK_UN)
 
     def test_lock_is_held_while_waiting_for_voice(self):
-        def check_lock():
+        def check_lock(_route):
             with (self.root/'.live.lock').open('a') as handle:
                 with self.assertRaises(BlockingIOError):
                     fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return False
+            raise patrol.PatrolError('未收到口令')
 
-        with patch('patrol.wait_for_voice_start', side_effect=check_lock), self.assertRaises(patrol.PatrolError):
+        with patch('patrol.confirm_g12_voice', side_effect=check_lock), self.assertRaises(patrol.PatrolError):
             self.call()
         self.connect.assert_not_called()
 
@@ -130,6 +135,57 @@ class VoicePatrolTests(unittest.TestCase):
             with self.subTest(update=update), self.assertRaises(patrol.PatrolError):
                 patrol.run_patrol(args(**update))
             self.connect.assert_not_called()
+
+    def test_g12_trigger_checks_route_and_acknowledges_before_navigation(self):
+        order = []
+        self.connect.side_effect = lambda *_a: (order.append('connect') or __import__('contextlib').nullcontext())
+        with patch('patrol.confirm_g12_voice', side_effect=lambda *_a: order.append('g12')), \
+             patch('patrol.play_voice_acknowledgement', side_effect=lambda *_a: order.append('ack')):
+            with contextlib.redirect_stdout(self.stdout):
+                patrol.run_patrol(args(voice_g12_a_key=True))
+        self.assertEqual(order, ['g12', 'ack', 'connect'])
+        self.execute.assert_called_once()
+        self.assertEqual(self.mocks[3].call_count, 2)
+
+    def test_g12_must_be_armed_and_failures_do_not_navigate(self):
+        for outcome in (False, RuntimeError('G12 已断开')):
+            with self.subTest(outcome=outcome), patch('builtins.input', return_value='ARM'), \
+                 patch('g12_voice.wait_for_g12', side_effect=outcome if isinstance(outcome, Exception) else None,
+                       return_value=outcome), self.assertRaises(patrol.PatrolError):
+                with contextlib.redirect_stdout(self.stdout):
+                    patrol.run_patrol(args(voice_g12_a_key=True))
+            self.connect.assert_not_called()
+            self.execute.assert_not_called()
+        with patch('builtins.input', return_value='NO'), self.assertRaises(patrol.PatrolError):
+            patrol.confirm_g12_voice(self.original)
+
+    def test_g12_ack_failure_or_changed_route_does_not_navigate(self):
+        with patch('patrol.confirm_g12_voice'), \
+             patch('patrol.play_voice_acknowledgement', side_effect=patrol.MediaError('播报失败')), \
+             self.assertRaises(patrol.MediaError), contextlib.redirect_stdout(self.stdout):
+            patrol.run_patrol(args(voice_g12_a_key=True))
+        self.connect.assert_not_called()
+        self.execute.assert_not_called()
+        self.mocks[1].side_effect = [self.map_info, ('different-map', 0)]
+        with patch('patrol.confirm_g12_voice'), patch('patrol.play_voice_acknowledgement') as ack, \
+             self.assertRaises(patrol.PatrolError), contextlib.redirect_stdout(self.stdout):
+            patrol.run_patrol(args(voice_g12_a_key=True))
+        ack.assert_not_called()
+        self.connect.assert_not_called()
+
+    def test_g12_option_requires_voice_trigger(self):
+        with self.assertRaisesRegex(patrol.PatrolError, '需要同时启用'):
+            patrol.run_patrol(args(voice_trigger=False, voice_g12_a_key=True))
+        self.connect.assert_not_called()
+
+    def test_g12_ack_plays_the_validated_cached_phrase(self):
+        from unittest.mock import Mock
+        journal = Mock()
+        with patch('patrol.play_voice_acknowledgement', new=PLAY_VOICE_ACKNOWLEDGEMENT), \
+             patch('patrol.play_recorded') as play:
+            patrol.play_voice_acknowledgement(journal)
+        self.mocks[-1].assert_called_once_with('voice_ack')
+        play.assert_called_once_with(journal, Path('voice-ack.wav'), patrol.play_aos)
 
 
 if __name__ == '__main__':

@@ -8,7 +8,7 @@ from pathlib import Path
 import cv2
 
 from gauge_cv_runtime import CandidateUncertain, NeedleUncertain, _align_gauge, _template_pose, evaluate
-from opencv_black_needle_experiment import estimate
+from gauge_needle import estimate
 
 CTX = {'map_name':'roll_test-20261126-092516', 'map_id':0, 'route_name':'GaugeTest'}
 NEW_CTX = {'map_name':'mine_rebuild_1130-20261130-150242', 'map_id':0, 'route_name':'GaugeNew1130'}

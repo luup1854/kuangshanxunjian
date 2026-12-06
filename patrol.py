@@ -25,7 +25,7 @@ from uuid import uuid4
 
 from inspection_media import (
     ArkVision, BodySpeaker, MediaError, atomic_write, capture_frame, checked_camera_url,
-    reading_text, require_program,
+    reading_text, require_program, check_jpeg,
 )
 from microsoft_offline_speech import MicrosoftOfflineSpeaker
 from offline_speech import DEFAULT_SPEED, DEFAULT_VOICE, OFFLINE_VOICES, OfflineSpeaker, ThrottledOfflineSpeaker
@@ -502,23 +502,30 @@ def confirm_route(route, stop_at_b=False):
     raise PatrolError("未收到实机启动确认。")
 
 
-def wait_for_voice_start():
-    # The recognizer owns and closes the microphone before it returns.
-    from voice_trigger import wait_for_start
-    return wait_for_start()
+def confirm_g12_voice(route):
+    from g12_voice import wait_for_g12
 
-
-def confirm_voice_route(route, stop_at_b=False):
-    display_route(route, stop_at_b)
-    print("语音待命：请确认机器狗已停稳、到 A 的路线通畅，且本程序是唯一导航任务发起方。"
-          "说‘开始矿山巡检’启动；按 Ctrl+C 退出。", flush=True)
+    display_route(route)
     try:
-        accepted = wait_for_voice_start()
-    except Exception as error:
-        raise PatrolError(f"语音监听失败：{error}") from error
+        armed = input("确认机器狗已停稳、到 A 的路线通畅，且本程序是唯一导航任务发起方；输入 ARM 进入 G12 语音待命。\n").strip()
+    except EOFError:
+        armed = ""
+    if armed != "ARM":
+        raise PatrolError("未进入 G12 语音待命。")
+    try:
+        accepted = wait_for_g12(a_key=True)
+    except (OSError, RuntimeError, ImportError, ValueError) as error:
+        raise PatrolError(f"G12 语音待命失败：{error}") from error
     if accepted is not True:
-        raise PatrolError("未收到有效的语音启动口令。")
-    print("收到语音口令，停止监听并重新检查巡检条件。", flush=True)
+        raise PatrolError("未收到有效的 G12 语音启动口令。")
+
+
+def play_voice_acknowledgement(journal):
+    from speech_cache import get_cached
+    wav = get_cached('voice_ack')
+    journal.update("voice_acknowledging")
+    play_recorded(journal, wav, play_aos)
+    journal.update("voice_acknowledged")
 
 
 def observation_handlers(args, journal):
@@ -572,10 +579,21 @@ def check_aos_audio():
         raise MediaError(f"AOS 播放前置检查失败：{error}") from error
 
 
-def dynamic_inspection_handlers(journal, live, *, c_gauge=False):
+def historical_image_paths(directory):
+    root = Path(directory).expanduser().resolve()
+    paths = {point: root / f'observation_{point.lower()}' / 'original.jpg' for point in ('B', 'C', 'D')}
+    for point, path in paths.items():
+        try:
+            check_jpeg(path.read_bytes())
+        except (OSError, MediaError) as error:
+            raise PatrolError(f'{point} 点历史照片无法读取：{path}：{error}') from error
+    return paths
+
+
+def dynamic_inspection_handlers(journal, live, *, c_gauge=False, historical_images=None):
     """D435i observations and same-request audio playback for the five-point mode."""
     from d435_inspection import ObservationError, observe
-    from d435_gauge_experiment import color_device
+    from d435_camera import color_device
     from speech_cache import SPEECH_TEXTS, get_cached
     observations = {}
     observation_attempts = {}
@@ -583,13 +601,15 @@ def dynamic_inspection_handlers(journal, live, *, c_gauge=False):
         journal.data.setdefault("point_timings_s", {}).setdefault(point, {})[name] = value
     if live:
         require_program("ffmpeg")
-        try:
-            color_device()
-        except RuntimeError as error:
-            raise MediaError(str(error)) from error
+        if historical_images is None:
+            try:
+                color_device()
+            except RuntimeError as error:
+                raise MediaError(str(error)) from error
         check_aos_audio()
         for key in SPEECH_TEXTS:
-            get_cached(key)
+            if key != 'voice_ack':
+                get_cached(key)
     client = None
 
     def scene_client():
@@ -613,6 +633,9 @@ def dynamic_inspection_handlers(journal, live, *, c_gauge=False):
                           "calibration_context": context}
                 if point == "C" and c_gauge:
                     kwargs["c_gauge"] = True
+                if historical_images is not None:
+                    kwargs["historical_image"] = historical_images[point]
+                    print(f'{point} 点使用历史照片：{historical_images[point]}', flush=True)
                 result = observe(point, directory, **kwargs)
             except ObservationError as error:
                 if point in ("B", "D") or (point == "C" and c_gauge):
@@ -794,6 +817,13 @@ def run_patrol(args):
     live_gauges = getattr(args, "live_gauges", False)
     enable_c_scene = getattr(args, "enable_c_scene", False)
     voice_trigger = getattr(args, "voice_trigger", False)
+    voice_g12_a_key = getattr(args, "voice_g12_a_key", False)
+    historical_dir = getattr(args, "historical_images", None)
+    if historical_dir and not (live and live_gauges and backend == "nos" and not enable_c_scene):
+        raise PatrolError("历史照片测试需 --live --live-gauges --nav-backend nos，且 C 点需为读表模式。")
+    historical_images = historical_image_paths(historical_dir) if historical_dir else None
+    if voice_g12_a_key and not voice_trigger:
+        raise PatrolError("--voice-g12-a-key 需要同时启用 --voice-trigger。")
     if voice_trigger and not (live and live_gauges and backend == "nos"):
         raise PatrolError("语音启动仅适用于 --live --live-gauges --nav-backend nos。")
     if enable_c_scene and not live_gauges:
@@ -842,26 +872,38 @@ def run_patrol(args):
         prefix = datetime.now().strftime("%Y%m%d-%H%M%S-")
         directory = Path(tempfile.mkdtemp(prefix=prefix, dir=RUNS))
         journal = RunJournal(directory, not live, args.gate, args.gauge_name, route, args.vision)
+        if historical_images:
+            journal.data['image_source'] = 'historical_photo'
+            journal.data['historical_images'] = {point: str(path) for point, path in historical_images.items()}
         print(f"{'实机' if live else '模拟'}巡检记录　{directory / 'result.json'}", flush=True)
         journal.update("preflight" if live else "simulating", nav_backend=backend,
                        verified_nav_values=args.verified_nav_values, enable_c_scene=enable_c_scene)
         try:
-            handlers = (dynamic_inspection_handlers(journal, live, c_gauge=not enable_c_scene) if live_gauges else
+            handlers = (dynamic_inspection_handlers(journal, live, c_gauge=not enable_c_scene,
+                        **({'historical_images': historical_images} if historical_images else {})) if live_gauges else
                         (None, None, None, None) if stop_at_b else observation_handlers(args, journal))
             if live:
                 if live_gauges:
+                    if historical_images:
+                        print("历史照片测试：B/C/D 不拍摄实时画面；读数、正常/异常播报和警报均来自旧照片。", flush=True)
+                        for point, path in historical_images.items():
+                            print(f"{point} 点历史照片：{path}", flush=True)
                     print("B/D 使用未校准的 OpenCV 试验角度；距 0.2 或 0.8 MPa 不超过 0.10 MPa 时无法确认，结果不能用于压力安全判断。", flush=True)
                     print("C 点启用千问画面识别和播报。" if enable_c_scene else "C 点防爆表正常范围为 0.02～0.08 MPa，读取结果未经校准。", flush=True)
                 if voice_trigger:
                     journal.update("voice_armed")
-                    confirm_voice_route(route, stop_at_b)
+                    from speech_cache import get_cached
+                    get_cached('voice_ack')
+                    confirm_g12_voice(route)
                     journal.update("voice_triggered")
                     if active_map() != map_info:
                         raise PatrolError("语音待命期间地图发生变化，请重新启动并确认路线。")
                     if RouteStore().select(map_info, args.route, complete=True) != route_snapshot:
                         raise PatrolError("语音待命期间路线发生变化，请重新启动并确认路线。")
                     # Hardware may have disconnected while listening.
-                    handlers = dynamic_inspection_handlers(journal, live, c_gauge=not enable_c_scene)
+                    handlers = dynamic_inspection_handlers(journal, live, c_gauge=not enable_c_scene,
+                               **({'historical_images': historical_images} if historical_images else {}))
+                    play_voice_acknowledgement(journal)
                 else:
                     confirm_route(route, stop_at_b)
             journal.update("connecting" if live else "sim_ready")
@@ -1021,7 +1063,10 @@ def main():
     run.add_argument("--paper-gauge-at-c", action="store_true", help="B 点简述物体，C 点固定播报演示压力值")
     run.add_argument("--alarm-at-d", action="store_true", help="五点路线，D 点播报异常和三秒警报后倒退至 E")
     run.add_argument("--live-gauges", action="store_true", help="五点 D435i 实时巡检，B/C/D 读表")
-    run.add_argument("--voice-trigger", action="store_true", help="现场确认路线后语音待命，说开始矿山巡检启动")
+    run.add_argument("--historical-images", type=Path, metavar="DIR",
+                     help="仅供实机联调：B/C/D 使用该目录各 observation_b/c/d/original.jpg 历史照片")
+    run.add_argument("--voice-trigger", action="store_true", help="使用 G12 A 键录音，离线识别巡检口令后启动")
+    run.add_argument("--voice-g12-a-key", action="store_true", help="兼容旧命令，需同时指定 --voice-trigger")
     run.add_argument("--enable-c-scene", action="store_true", help="恢复 C 点拍照、千问画面识别及语音播报")
     run.add_argument("--verified-nav-values", action="store_true",
                      help="仅在原厂确认固件回显非零目标编号，并保留编号范围后启用任务归属校验")

@@ -6,7 +6,7 @@ import unittest
 import cv2
 import numpy as np
 
-from opencv_black_needle_experiment import NeedleUncertain, estimate
+from gauge_needle import NeedleUncertain, estimate
 
 TICKS = [225, 279, 333, 27, 81, 135]
 

@@ -22,6 +22,15 @@ def args(**changes):
 
 
 class LiveGaugeEntryTests(unittest.TestCase):
+    def test_historical_mode_requires_explicit_live_gauge_and_valid_images(self):
+        with tempfile.TemporaryDirectory() as root:
+            for update in ({'live': False}, {'live': True, 'nav_backend': 'aos'},
+                           {'live': True, 'enable_c_scene': True}, {'live': True, 'live_gauges': False}):
+                with self.subTest(update=update), self.assertRaisesRegex(patrol.PatrolError, '历史照片测试需'):
+                    patrol.run_patrol(args(historical_images=Path(root), **update))
+            with self.assertRaisesRegex(patrol.PatrolError, '历史照片无法读取'):
+                patrol.historical_image_paths(root)
+
     def test_simulation_reads_c_and_sends_no_cloud_requests(self):
         with tempfile.TemporaryDirectory() as root, patch("patrol.RUNS", Path(root)), contextlib.redirect_stdout(io.StringIO()):
             with patch("patrol.QwenOmni.from_environment", side_effect=AssertionError("unexpected Qwen request")):
@@ -69,7 +78,7 @@ class LiveGaugeEntryTests(unittest.TestCase):
             route={'map_name':'map', 'map_id':0, 'route_name':'route'}
             journal=patrol.RunJournal(directory, False, 'speech', None, route, 'scene')
             qwen_guard=patch('patrol.QwenOmni.from_environment', side_effect=AssertionError('unexpected Qwen call'))
-            with (patch('d435_gauge_experiment.color_device'), patch('patrol.check_aos_audio'),
+            with (patch('d435_camera.color_device'), patch('patrol.check_aos_audio'),
                   patch('speech_cache.get_cached', return_value=Path('cached.wav')),
                   patch('patrol.play_aos', side_effect=lambda _wav, rid: {'request_id':rid, 'status':'completed'}),
                   patch('d435_inspection.observe', side_effect=observe) as observe_mock, qwen_guard as qwen):
@@ -95,7 +104,7 @@ class LiveGaugeEntryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             directory=Path(root)
             journal=patrol.RunJournal(directory, False, 'speech', None, {}, 'scene')
-            with (patch('d435_gauge_experiment.color_device'), patch('patrol.check_aos_audio'),
+            with (patch('d435_camera.color_device'), patch('patrol.check_aos_audio'),
                   patch('speech_cache.get_cached'), patch('d435_inspection.observe',side_effect=fake_observe),
                   patch('patrol.QwenOmni.from_environment',side_effect=AssertionError('unexpected cloud'))):
                 observe,*_=patrol.dynamic_inspection_handlers(journal,True)
@@ -113,7 +122,7 @@ class LiveGaugeEntryTests(unittest.TestCase):
             raise ObservationError('当前地图或路线不匹配表盘参考配置')
         with tempfile.TemporaryDirectory() as root:
             journal=patrol.RunJournal(Path(root), False, 'speech', None, {}, 'scene')
-            with (patch('d435_gauge_experiment.color_device'), patch('patrol.check_aos_audio'),
+            with (patch('d435_camera.color_device'), patch('patrol.check_aos_audio'),
                   patch('speech_cache.get_cached'), patch('d435_inspection.observe',side_effect=fake_observe)):
                 observe,*_=patrol.dynamic_inspection_handlers(journal,True)
                 with self.assertRaises(ObservationError) as caught:
@@ -128,7 +137,7 @@ class LiveGaugeEntryTests(unittest.TestCase):
             raise ObservationError('unexpected internal error')
         with tempfile.TemporaryDirectory() as root:
             journal=patrol.RunJournal(Path(root), False, 'speech', None, {}, 'scene')
-            with (patch('d435_gauge_experiment.color_device'), patch('patrol.check_aos_audio'),
+            with (patch('d435_camera.color_device'), patch('patrol.check_aos_audio'),
                   patch('speech_cache.get_cached'), patch('d435_inspection.observe',side_effect=fake_observe)):
                 observe,*_=patrol.dynamic_inspection_handlers(journal,True)
                 with self.assertRaises(ObservationError) as caught:
@@ -186,7 +195,7 @@ class LiveGaugeEntryTests(unittest.TestCase):
             directory = Path(root)
             route = {"map_name": "map", "map_id": 0, "route_name": "route"}
             journal = patrol.RunJournal(directory, False, "speech", None, route, "scene")
-            with (patch("d435_gauge_experiment.color_device"), patch("patrol.check_aos_audio"),
+            with (patch("d435_camera.color_device"), patch("patrol.check_aos_audio"),
                   patch("patrol.QwenOmni.from_environment", side_effect=MediaError("Arrearage")) as qwen,
                   patch("speech_cache.get_cached"), patch("d435_inspection.observe", return_value={}) as observe):
                 get_observation, _, _, _, _ = patrol.dynamic_inspection_handlers(journal, True)
@@ -203,7 +212,7 @@ class LiveGaugeEntryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             directory = Path(root)
             journal = patrol.RunJournal(directory, False, "speech", None, {}, "scene")
-            with (patch("d435_gauge_experiment.color_device"), patch("patrol.check_aos_audio"),
+            with (patch("d435_camera.color_device"), patch("patrol.check_aos_audio"),
                   patch("speech_cache.get_cached", side_effect=lambda key: Path(key)),
                   patch("patrol.play_aos", return_value={"request_id":"id","status":"completed"}) as play):
                 _, _, _, speak_issue, _ = patrol.dynamic_inspection_handlers(journal, True)
@@ -228,7 +237,7 @@ class LiveGaugeEntryTests(unittest.TestCase):
             directory = Path(root)
             (directory / "observation_c").mkdir()
             journal = patrol.RunJournal(directory, False, "speech", None, {}, "scene")
-            with (patch("d435_gauge_experiment.color_device"), patch("patrol.check_aos_audio"),
+            with (patch("d435_camera.color_device"), patch("patrol.check_aos_audio"),
                   patch("patrol.QwenOmni.from_environment", return_value=FakeQwen()),
                   patch("speech_cache.get_cached"),
                   patch("patrol.convert_audio", return_value=directory / "audio.wav"),
@@ -251,7 +260,7 @@ class LiveGaugeEntryTests(unittest.TestCase):
             directory = Path(root)
             (directory / "observation_c").mkdir()
             journal = patrol.RunJournal(directory, False, "speech", None, {}, "scene")
-            with (patch("d435_gauge_experiment.color_device"), patch("patrol.check_aos_audio"),
+            with (patch("d435_camera.color_device"), patch("patrol.check_aos_audio"),
                   patch("patrol.QwenOmni.from_environment", return_value=FakeQwen()),
                   patch("speech_cache.get_cached"),
                   patch("patrol.convert_audio", return_value=directory / "audio.wav"),
@@ -279,7 +288,7 @@ class LiveGaugeEntryTests(unittest.TestCase):
             (directory / 'observation_c').mkdir()
             journal = patrol.RunJournal(directory, False, 'speech', None, {}, 'scene')
             client = FakeQwen()
-            with (patch('d435_gauge_experiment.color_device'), patch('patrol.check_aos_audio'),
+            with (patch('d435_camera.color_device'), patch('patrol.check_aos_audio'),
                   patch('patrol.QwenOmni.from_environment', return_value=client),
                   patch('speech_cache.get_cached'), patch('patrol.convert_audio', return_value=directory/'audio.wav'),
                   patch('patrol.check_wav'), patch('patrol.play_aos', return_value={'request_id':'id','status':'completed'}) as play):
@@ -302,7 +311,7 @@ class LiveGaugeEntryTests(unittest.TestCase):
             (directory / 'observation_c').mkdir()
             journal = patrol.RunJournal(directory, False, 'speech', None, {}, 'scene')
             client = FakeQwen()
-            with (patch('d435_gauge_experiment.color_device'), patch('patrol.check_aos_audio'),
+            with (patch('d435_camera.color_device'), patch('patrol.check_aos_audio'),
                   patch('patrol.QwenOmni.from_environment', return_value=client),
                   patch('speech_cache.get_cached'), patch('patrol.play_aos') as play):
                 _, _, speak, _, _ = patrol.dynamic_inspection_handlers(journal, True)

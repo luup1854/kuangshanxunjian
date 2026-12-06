@@ -18,6 +18,7 @@ from qwen_omni import MODEL, OmniResponse, QwenOmni, check_wav, convert_audio
 
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parent / "audio_cache" / "fixed"
 SPEECH_TEXTS = {
+    "voice_ack": "能源小矿收到。",
     "start": "开始矿山巡检。",
     "identify": "开始识别。",
     "normal": "电接点压力表显示压力正常。",
