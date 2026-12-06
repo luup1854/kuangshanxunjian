@@ -25,6 +25,29 @@ def synthetic(needle):
 
 
 class OpenCVNeedleExperimentTests(unittest.TestCase):
+    def test_c_ignores_mechanism_outside_scale(self):
+        for angle in (225, 315, 357, 27, 120):
+            with self.subTest(angle=angle):
+                image = synthetic(angle)
+                cv2.line(image, (112, 112), (112, 194), (0, 0, 0), 8)
+                result = estimate(image, TICKS, scale_only=True)
+                self.assertLessEqual(abs((result['angle_deg'] - angle + 180) % 360 - 180), 3)
+                self.assertFalse(result['confirmed'])
+
+    def test_c_mechanism_without_needle_is_not_a_reading(self):
+        image = synthetic(None)
+        cv2.line(image, (112, 112), (112, 194), (0, 0, 0), 8)
+        with self.assertRaises(NeedleUncertain):
+            estimate(image, TICKS, scale_only=True)
+
+    def test_c_mechanism_does_not_hide_contact_overlap(self):
+        for angle in (279, 81):
+            with self.subTest(angle=angle):
+                image = synthetic(angle)
+                cv2.line(image, (112, 112), (112, 194), (0, 0, 0), 8)
+                with self.assertRaisesRegex(NeedleUncertain, '重合'):
+                    estimate(image, TICKS, scale_only=True)
+
     def test_central_needle_returns_unverified_candidate(self):
         data = estimate(synthetic(357), TICKS)
         self.assertFalse(data['confirmed'])

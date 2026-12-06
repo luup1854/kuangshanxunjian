@@ -22,6 +22,8 @@ SPEECH_TEXTS = {
     "identify": "开始识别。",
     "normal": "电接点压力表显示压力正常。",
     "abnormal": "电接点压力表压力异常。",
+    "c_normal": "防爆电接点压力表显示压力正常。",
+    "c_abnormal": "防爆电接点压力表压力异常。",
     "finish": "巡检完毕，准备返航。",
     "camera_failed": "相机取图失败。",
     "gauge_unclear": "表盘不清晰，无法识别。",

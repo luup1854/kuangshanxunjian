@@ -55,6 +55,43 @@ class WorkflowTests(unittest.TestCase):
         self.assertTrue(any(stage == 'release_confirmed' and point == 'C' and f.get('observation_skipped') is True
                             for stage, point, f in self.events))
 
+    def test_c_gauge_announces_status_and_waits_before_d(self):
+        def observe(point):
+            if point == 'C':
+                self.actions.append(('observe', point))
+                return {'status': 'candidate_unverified', 'confirmed': False, 'checks_passed': True,
+                        'source': 'opencv_estimate', 'value': 0.04, 'unit': 'MPa', 'pressure_state': 'normal',
+                        'calibration_verified': False, 'image_path': str(self.image)}
+            return self.observe(point)
+        run_three_gauge_patrol(self.robot, observe, self.fixed, self.scene, self.issue, self.alarm,
+                               self.record, ensure_start=lambda: self.robot.check_at('A'),
+                               guard_band=0, c_gauge=True, wait=lambda _: None)
+        self.assertLess(self.actions.index(('observe', 'C')),
+                        self.actions.index(('fixed', 'C', 'c_normal')))
+        self.assertLess(self.actions.index(('fixed', 'C', 'c_normal')),
+                        self.actions.index(('go', 'D')))
+        self.assertFalse(any(a[0] == 'alarm' and a[1] == 'C' for a in self.actions))
+
+    def test_c_gauge_boundaries_and_alarm(self):
+        for value, expected in [(0, 'abnormal'), (0.02, 'normal'), (0.08, 'normal'), (0.1, 'abnormal')]:
+            with self.subTest(value=value):
+                self.actions.clear()
+                self.robot = Robot(self.actions)
+                def observe(point):
+                    if point != 'C':
+                        return self.observe(point)
+                    return {'status': 'candidate_unverified', 'confirmed': False, 'checks_passed': True,
+                            'source': 'opencv_estimate', 'value': value, 'unit': 'MPa',
+                            'pressure_state': expected, 'calibration_verified': False,
+                            'image_path': str(self.image)}
+                run_three_gauge_patrol(self.robot, observe, self.fixed, self.scene, self.issue, self.alarm,
+                                       self.record, ensure_start=lambda: self.robot.check_at('A'),
+                                       guard_band=0, c_gauge=True, wait=lambda _: None)
+                self.assertIn(('fixed', 'C', 'c_' + expected), self.actions)
+                self.assertEqual(('alarm', 'C', 3) in self.actions, expected == 'abnormal')
+                if expected == 'abnormal':
+                    self.assertLess(self.actions.index(('alarm', 'C', 3)), self.actions.index(('go', 'D')))
+
     def test_disabled_c_does_not_continue_if_position_changed_while_waiting(self):
         def wait(_seconds): self.robot.current='elsewhere'
         with self.assertRaisesRegex(InspectionHalted, '位置不符'):

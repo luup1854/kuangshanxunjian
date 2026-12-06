@@ -22,7 +22,7 @@ def args(**changes):
 
 
 class LiveGaugeEntryTests(unittest.TestCase):
-    def test_simulation_skips_c_observation_and_sends_no_cloud_requests(self):
+    def test_simulation_reads_c_and_sends_no_cloud_requests(self):
         with tempfile.TemporaryDirectory() as root, patch("patrol.RUNS", Path(root)), contextlib.redirect_stdout(io.StringIO()):
             with patch("patrol.QwenOmni.from_environment", side_effect=AssertionError("unexpected Qwen request")):
                 patrol.run_patrol(args())
@@ -30,11 +30,10 @@ class LiveGaugeEntryTests(unittest.TestCase):
             events = json.loads(path.read_text())["events"]
         selected = [(e["stage"], e.get("point")) for e in events]
         fixed = [(e.get("point"), e.get("phrase_key")) for e in events if e["stage"] == "playing_fixed"]
-        self.assertEqual(fixed, [("A", "start"), ("B", "identify"), ("B", "normal"),
+        self.assertEqual(fixed, [("A", "start"), ("B", "identify"), ("B", "normal"), ("C", "identify"), ("C", "c_normal"),
                                  ("D", "identify"), ("D", "abnormal"), ("D", "finish")])
-        self.assertIn(("waiting", "C"), selected)
-        self.assertNotIn(("observing", "C"), selected)
-        self.assertNotIn(("playing", "C"), selected)
+        self.assertIn(("observing", "C"), selected)
+        self.assertIn(("playing_fixed", "C"), selected)
         self.assertLess(selected.index(("release_confirmed", "B")), selected.index(("navigating", "C")))
         self.assertLess(selected.index(("release_confirmed", "C")), selected.index(("navigating", "D")))
         self.assertLess(selected.index(("alarm_completed", "D")), selected.index(("navigating", "E")))
@@ -137,7 +136,7 @@ class LiveGaugeEntryTests(unittest.TestCase):
                 self.assertFalse(caught.exception.retryable_image)
 
     def test_failed_observation_is_spoken_and_next_point_dispatched(self):
-        def handlers(_journal, _live):
+        def handlers(_journal, _live, **_kwargs):
             def observe(_point):
                 raise MediaError("相机失败")
             def speak_fixed(_point, _key, request_id):
@@ -156,7 +155,7 @@ class LiveGaugeEntryTests(unittest.TestCase):
         self.assertIn(("completed", "E"), stages)
 
     def test_unverified_candidate_announces_model_source_before_status(self):
-        def handlers(_journal, _live):
+        def handlers(_journal, _live, **_kwargs):
             def observe(point):
                 if point == "C":
                     return {"status": "scene", "checks_passed": True, "description": "黄色箱子。",
@@ -170,7 +169,7 @@ class LiveGaugeEntryTests(unittest.TestCase):
                 return {"request_id": request_id, "status": "completed"}
             return observe, speak, speak_scene, None, None
         with tempfile.TemporaryDirectory() as root, patch("patrol.RUNS", Path(root)), patch("patrol.dynamic_inspection_handlers", handlers), contextlib.redirect_stdout(io.StringIO()):
-            patrol.run_patrol(args())
+            patrol.run_patrol(args(enable_c_scene=True))
             (path,) = Path(root).glob("*/result.json")
             saved = json.loads(path.read_text())
         events = [(e["stage"], e.get("point")) for e in saved["events"]]

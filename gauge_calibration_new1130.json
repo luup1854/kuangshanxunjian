@@ -32,6 +32,23 @@
       "reference": "gauge_calibration/d-reference.jpg",
       "reference_sha256": "fcd2ddd4a94af2d1340898afade34f037d134aa9ff883143ed9ae4df9dffa39a",
       "note": "旧图的参考图及假设角度复制至新路线；尚未现场核对是否同一表或逐表标定，仅作实验，不用于安全判断"
+    },
+    "C": {
+      "verified": false,
+      "ticks_deg": [
+        220,
+        275,
+        330,
+        25,
+        80,
+        135
+      ],
+      "minimum": 0,
+      "maximum": 0.1,
+      "unit": "MPa",
+      "reference": "gauge_calibration/c-reference-new1130.png",
+      "reference_sha256": "103b312ba75b66f072d03166710bced4aebb843fa9db47453c79165abee552de",
+      "note": "现场零位样本建立的试验参考图；其余刻度角为近似假设，尚未验证非零读数，仅供现场联调，不能用于压力安全判断"
     }
   }
 }

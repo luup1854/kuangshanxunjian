@@ -215,7 +215,7 @@ def _refine_circle(hsv, edges, x, y, radius):
     return None
 
 
-def single_gauge(image):
+def single_gauge(image, *, allow_gray=False):
     """Select one light circular dial above the yellow box, or reject ambiguity."""
     if image is None or image.ndim != 3:
         raise ObservationError('无法读取 D435i 彩色照片')
@@ -236,7 +236,13 @@ def single_gauge(image):
                 abs(y+radius-top) <= radius*0.65):
             continue
         initial = (x, y, radius)
-        refined = initial if _circle_quality(hsv, edges, *initial) else _refine_circle(hsv, edges, *initial)
+        if allow_gray:
+            theta = np.linspace(0, 2 * np.pi, 360, endpoint=False)
+            xs = np.clip(np.rint(x + radius * np.cos(theta)).astype(int), 0, width - 1)
+            ys = np.clip(np.rint(y + radius * np.sin(theta)).astype(int), 0, height - 1)
+            refined = initial if np.mean(edges[ys, xs] > 0) >= 0.8 else None
+        else:
+            refined = initial if _circle_quality(hsv, edges, *initial) else _refine_circle(hsv, edges, *initial)
         if refined is not None:
             rx, ry, rr = refined
             if (bx <= rx <= bx+bw and ry < top and rr*2 <= bw*0.75 and
@@ -257,11 +263,11 @@ def single_gauge(image):
     }
 
 
-def observe(point, output_dir, *, device=DEFAULT_DEVICE, client=None, calibration_context=None):
+def observe(point, output_dir, *, device=DEFAULT_DEVICE, client=None, calibration_context=None, c_gauge=False):
     """Capture and observe B/C/D. Never promotes model estimates to verified values.
 
-    Each call retains its original image. B/D are unverified OpenCV candidates;
-    C uses Qwen for a scene description. No pressure candidate is a verified measurement.
+    Each call retains its original image. B/D use OpenCV. C can use OpenCV
+    for a separately configured gauge or Qwen for a scene description.
     """
     if point not in ('B', 'C', 'D'):
         raise ObservationError('仅支持 B、C、D 观察点')
@@ -271,7 +277,7 @@ def observe(point, output_dir, *, device=DEFAULT_DEVICE, client=None, calibratio
     if original.exists():
         raise ObservationError('观察目录中已存在原图，拒绝覆盖')
     result = {'point': point, 'status': 'failed', 'stage': 'capture', 'confirmed': False,
-              'source': 'qwen_estimate' if point == 'C' else 'opencv_estimate', 'checks_passed': False,
+              'source': 'qwen_estimate' if point == 'C' and not c_gauge else 'opencv_estimate', 'checks_passed': False,
               'timings_s': {'capture': None, 'first_audio_from_request': None,
                             'last_audio_from_request': None, 'qwen_request': None,
                             'audio_conversion': None}}
@@ -292,7 +298,7 @@ def observe(point, output_dir, *, device=DEFAULT_DEVICE, client=None, calibratio
         result['stage'] = 'image_quality'
         image = cv2.imread(str(original), cv2.IMREAD_COLOR)
         result['mean_brightness'] = check_frame_quality(image)
-        if point == 'C':
+        if point == 'C' and not c_gauge:
             client = client or QwenOmni.from_environment()
             result['stage'] = 'recognition'
             response = _describe_scene(client, original, directory, result)
@@ -300,7 +306,7 @@ def observe(point, output_dir, *, device=DEFAULT_DEVICE, client=None, calibratio
             result.update(kind='scene', status='completed', checks_passed=True)
         else:
             result['stage'] = 'crop'
-            crop, geometry = single_gauge(image)
+            crop, geometry = single_gauge(image, allow_gray=True) if point == 'C' and c_gauge else single_gauge(image)
             result['crop_geometry'] = geometry
             crop_path = directory / 'gauge.jpg'
             if not cv2.imwrite(str(crop_path), crop, [cv2.IMWRITE_JPEG_QUALITY, 96]):

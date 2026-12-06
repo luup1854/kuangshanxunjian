@@ -572,7 +572,7 @@ def check_aos_audio():
         raise MediaError(f"AOS 播放前置检查失败：{error}") from error
 
 
-def dynamic_inspection_handlers(journal, live):
+def dynamic_inspection_handlers(journal, live, *, c_gauge=False):
     """D435i observations and same-request audio playback for the five-point mode."""
     from d435_inspection import ObservationError, observe
     from d435_gauge_experiment import color_device
@@ -601,7 +601,7 @@ def dynamic_inspection_handlers(journal, live):
     def do_observe(point):
         attempt = observation_attempts.get(point, 0) + 1
         observation_attempts[point] = attempt
-        if attempt > (2 if point in ("B", "D") else 1):
+        if attempt > (2 if point in ("B", "D") or (point == "C" and c_gauge) else 1):
             raise RuntimeError("观察次数超限")
         directory = journal.directory / f"observation_{point.lower()}"
         if attempt == 2:
@@ -609,10 +609,13 @@ def dynamic_inspection_handlers(journal, live):
         if live:
             context = journal.data.get("route") or {}
             try:
-                result = observe(point, directory, client=scene_client() if point == "C" else None,
-                                 calibration_context=context)
+                kwargs = {"client": scene_client() if point == "C" and not c_gauge else None,
+                          "calibration_context": context}
+                if point == "C" and c_gauge:
+                    kwargs["c_gauge"] = True
+                result = observe(point, directory, **kwargs)
             except ObservationError as error:
-                if point in ("B", "D"):
+                if point in ("B", "D") or (point == "C" and c_gauge):
                     # Only retry known imaging/visual failures whose evidence was
                     # actually persisted. Unknown/configuration errors are not
                     # promoted to recoverable camera faults.
@@ -638,7 +641,11 @@ def dynamic_inspection_handlers(journal, live):
             image = directory / "original.jpg"
             atomic_write(image, SIMULATION_IMAGE.read_bytes())
             result = {"image_path": str(image), "checks_passed": True}
-            if point == "C":
+            if point == "C" and c_gauge:
+                result.update(kind="gauge", status="candidate_unverified", confirmed=False,
+                              source="opencv_estimate", calibration_verified=False, unit="MPa", value=0.04,
+                              pressure_state="normal")
+            elif point == "C":
                 result.update(kind="scene", status="scene", description="模拟画面中有一个黄色箱子。")
             else:
                 result.update(kind="gauge", status="candidate_unverified", confirmed=False,
@@ -814,6 +821,12 @@ def run_patrol(args):
             raise PatrolError("五点路线请选择 --live-gauges 或固定演示模式。")
         if (alarm_at_d or live_gauges) and not route["points"]["E"].get("reverse", False):
             raise PatrolError("E 点需要设置为倒退，请重录 E 并指定 --reverse。")
+        if live and live_gauges and not enable_c_scene:
+            from gauge_cv_runtime import NeedleUncertain, validate_c_calibration
+            try:
+                validate_c_calibration(route)
+            except NeedleUncertain as error:
+                raise PatrolError(f"C 点防爆压力表配置未完成：{error}。") from error
     else:
         route = simulation_route()
         if alarm_at_d or live_gauges:
@@ -833,12 +846,12 @@ def run_patrol(args):
         journal.update("preflight" if live else "simulating", nav_backend=backend,
                        verified_nav_values=args.verified_nav_values, enable_c_scene=enable_c_scene)
         try:
-            handlers = (dynamic_inspection_handlers(journal, live) if live_gauges else
+            handlers = (dynamic_inspection_handlers(journal, live, c_gauge=not enable_c_scene) if live_gauges else
                         (None, None, None, None) if stop_at_b else observation_handlers(args, journal))
             if live:
                 if live_gauges:
                     print("B/D 使用未校准的 OpenCV 试验角度；距 0.2 或 0.8 MPa 不超过 0.10 MPa 时无法确认，结果不能用于压力安全判断。", flush=True)
-                    print("C 点启用千问画面识别和播报。" if enable_c_scene else "C 点停稳后停留 2 秒，不拍照、不请求千问、不播报。", flush=True)
+                    print("C 点启用千问画面识别和播报。" if enable_c_scene else "C 点防爆表正常范围为 0.02～0.08 MPa，读取结果未经校准。", flush=True)
                 if voice_trigger:
                     journal.update("voice_armed")
                     confirm_voice_route(route, stop_at_b)
@@ -848,7 +861,7 @@ def run_patrol(args):
                     if RouteStore().select(map_info, args.route, complete=True) != route_snapshot:
                         raise PatrolError("语音待命期间路线发生变化，请重新启动并确认路线。")
                     # Hardware may have disconnected while listening.
-                    handlers = dynamic_inspection_handlers(journal, live)
+                    handlers = dynamic_inspection_handlers(journal, live, c_gauge=not enable_c_scene)
                 else:
                     confirm_route(route, stop_at_b)
             journal.update("connecting" if live else "sim_ready")
@@ -887,6 +900,7 @@ def run_patrol(args):
                             run_three_gauge_patrol(robot, *handlers, record_dynamic,
                                                    ensure_start=ensure_start, guard_band=0,
                                                    enable_c_scene=enable_c_scene,
+                                                   c_gauge=not enable_c_scene,
                                                    wait=time.sleep if live else lambda _seconds: None)
                         except InspectionHalted as error:
                             raise PatrolError(str(error)) from error
@@ -1006,7 +1020,7 @@ def main():
     run.add_argument("--stop-at-b", action="store_true", help="单点联调，到 B 并确认停稳后结束")
     run.add_argument("--paper-gauge-at-c", action="store_true", help="B 点简述物体，C 点固定播报演示压力值")
     run.add_argument("--alarm-at-d", action="store_true", help="五点路线，D 点播报异常和三秒警报后倒退至 E")
-    run.add_argument("--live-gauges", action="store_true", help="五点 D435i 实时巡检，B/D 图像估读、C 默认只停留")
+    run.add_argument("--live-gauges", action="store_true", help="五点 D435i 实时巡检，B/C/D 读表")
     run.add_argument("--voice-trigger", action="store_true", help="现场确认路线后语音待命，说开始矿山巡检启动")
     run.add_argument("--enable-c-scene", action="store_true", help="恢复 C 点拍照、千问画面识别及语音播报")
     run.add_argument("--verified-nav-values", action="store_true",

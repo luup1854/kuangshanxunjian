@@ -42,7 +42,7 @@ def _check_receipt(receipt, request_id, label):
         raise ValueError(f"{label}未确认本次播放完成")
 
 
-def run_three_gauge_patrol(robot, observe, speak_fixed, speak_scene, speak_issue, alarm, record, *, ensure_start, guard_band, enable_c_scene=False, wait=sleep):
+def run_three_gauge_patrol(robot, observe, speak_fixed, speak_scene, speak_issue, alarm, record, *, ensure_start, guard_band, enable_c_scene=False, c_gauge=False, wait=sleep):
     """Execute A-B-C-D-E using injected adapters, without creating robot clients.
 
     ensure_start() must ensure A is reached and stable, including go-to-A if
@@ -59,7 +59,9 @@ def run_three_gauge_patrol(robot, observe, speak_fixed, speak_scene, speak_issue
             verification_evidence:<nonempty str>, pressure_state:'normal'|'abnormal',
             image_path:<file>}, or value:<number> and unit:'MPa'. The adapter must independently
             establish this provenance; model self-assertions do not qualify.
-      C when enabled: {status:'scene', checks_passed:True, description:<text>, image_path:<file>}
+      C gauge: {status:'candidate_unverified', confirmed:False, checks_passed:True,
+            source:'opencv_estimate', value:<number>, unit:'MPa', calibration_verified:False}.
+      C scene: {status:'scene', checks_passed:True, description:<text>, image_path:<file>}
     checks_passed only covers adapter checks and never implies independent
     validation of accuracy. speak_fixed(point,key,id), speak_scene(point,text,id), speak_issue(point,reason,id)
     and alarm(point,id,3) return matching completion receipts. Fixed keys are
@@ -96,6 +98,24 @@ def run_three_gauge_patrol(robot, observe, speak_fixed, speak_scene, speak_issue
         except (KeyError, TypeError) as exc:
             raise ObservationRejected('缺少原图') from exc
         if point == 'C':
+            if c_gauge:
+                if (result.get('status') != 'candidate_unverified' or result.get('confirmed') is not False
+                        or result.get('source') != 'opencv_estimate' or result.get('unit') != 'MPa'
+                        or result.get('calibration_verified') is not False):
+                    raise ObservationRejected('防爆压力表读数无效')
+                try:
+                    value = _decimal(result['value'])
+                except (KeyError, ValueError) as exc:
+                    raise ObservationRejected('防爆压力表读数无效') from exc
+                if not Decimal('0') <= value <= Decimal('0.1'):
+                    raise ObservationRejected('防爆压力表读数超出量程')
+                normal = Decimal('0.02') <= value <= Decimal('0.08')
+                expected = 'normal' if normal else 'abnormal'
+                if result.get('pressure_state') != expected:
+                    raise ObservationRejected('防爆压力表状态与读数不一致')
+                print(f'C 点防爆压力表 OpenCV 候选压力：{value} MPa；判断：'
+                      f'{"正常" if normal else "异常"}（未经校准）', flush=True)
+                return result, None, normal
             text = result.get('description')
             if result.get('status') != 'scene' or not isinstance(text, str) or not text.strip() or len(text) > 500:
                 raise ObservationRejected('画面描述无效')
@@ -161,7 +181,7 @@ def run_three_gauge_patrol(robot, observe, speak_fixed, speak_scene, speak_issue
             stage = "确认停稳"
             pose = robot.check_at(current)
             record("stopped", point=current, pose=pose)
-            if current == "C" and not enable_c_scene:
+            if current == "C" and not enable_c_scene and not c_gauge:
                 stage = "C点停留"
                 record("waiting", point=current, duration_s=2, observation_skipped=True)
                 wait(2)
@@ -180,7 +200,7 @@ def run_three_gauge_patrol(robot, observe, speak_fixed, speak_scene, speak_issue
                 result, text, normal = check_observation(current)
             except (MediaError, ObservationRejected) as error:
                 failure = error
-            if (isinstance(failure, ObservationError) and current in ("B", "D") and
+            if (isinstance(failure, ObservationError) and (current in ("B", "D") or c_gauge and current == "C") and
                     getattr(failure, 'retryable_image', False) is True):
                 record("observation_retry", point=current, reason=str(failure), attempt=2)
                 print(f"{current} 点取图或识别未确认，停稳后补拍一次。", flush=True)
@@ -197,7 +217,7 @@ def run_three_gauge_patrol(robot, observe, speak_fixed, speak_scene, speak_issue
             if failure is not None:
                 error = failure
                 reason = str(error) or type(error).__name__
-                if current in ("B", "D"):
+                if current in ("B", "D") or (current == "C" and c_gauge):
                     candidate = getattr(error, 'candidate', None)
                     try:
                         value = _decimal(candidate.get('value')) if isinstance(candidate, dict) and candidate.get('unit') == 'MPa' else None
@@ -208,7 +228,7 @@ def run_three_gauge_patrol(robot, observe, speak_fixed, speak_scene, speak_issue
                     if value is None:
                         print(f"{current} 点 OpenCV 未得到候选压力；无法确认：{reason}", flush=True)
                     else:
-                        print(f"{current} 点 OpenCV 候选压力：{value} MPa；无法确认：{reason}", flush=True)
+                        print(f"{current} 点 OpenCV 候选压力：{value} MPa（未经校准）；无法确认：{reason}", flush=True)
                     diagnostics = getattr(error, 'needle_diagnostics', None)
                     if isinstance(diagnostics, dict):
                         peaks = diagnostics.get('ranked_peaks')
@@ -240,12 +260,12 @@ def run_three_gauge_patrol(robot, observe, speak_fixed, speak_scene, speak_issue
                 record("release_confirmed", point=current, pose=pose, recognition_failed=True)
                 continue
             observations[current] = result
-            if result.get("source") == "opencv_estimate":
+            if result.get("source") == "opencv_estimate" and current != "C":
                 label = "正常" if normal else "异常"
-                print(f"{current} 点 OpenCV 候选压力：{result['value']} MPa；判断：{label}", flush=True)
+                print(f"{current} 点 OpenCV 候选压力：{result['value']} MPa；判断：{label}（未经校准）", flush=True)
             record("observation_ready", point=current, observation=result, estimated_normal=normal)
             stage = "播报"
-            if current == "C":
+            if current == "C" and not c_gauge:
                 rid = uuid4().hex
                 record("playing", point=current, request_id=rid, text=text)
                 try:
@@ -266,7 +286,10 @@ def run_three_gauge_patrol(robot, observe, speak_fixed, speak_scene, speak_issue
             else:
                 if result.get("source") != "opencv_estimate" and result.get("status") == "candidate_unverified":
                     play_fixed(current, "model_estimate")
-                play_fixed(current, "normal" if normal else "abnormal")
+                key = "normal" if normal else "abnormal"
+                if current == "C" and c_gauge:
+                    key = "c_" + key
+                play_fixed(current, key)
             if normal is False:
                 stage = "警报"
                 aid = uuid4().hex

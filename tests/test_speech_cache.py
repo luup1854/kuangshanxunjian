@@ -70,8 +70,9 @@ class SpeechCacheTests(unittest.TestCase):
                 get_cached('identify', directory, voice='other')
 
     def test_known_sentences_are_distinct(self):
-        self.assertEqual(len(SPEECH_TEXTS), 10)
-        self.assertEqual(len(set(SPEECH_TEXTS.values())), 10)
+        self.assertEqual(len(set(SPEECH_TEXTS.values())), len(SPEECH_TEXTS))
+        self.assertIn('c_normal', SPEECH_TEXTS)
+        self.assertIn('c_abnormal', SPEECH_TEXTS)
 
     def test_failure_messages_are_cached_and_reused_without_network(self):
         keys = ('camera_failed', 'gauge_unclear', 'cloud_failed', 'scene_failed')

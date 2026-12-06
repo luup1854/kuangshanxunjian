@@ -25,7 +25,7 @@ def _steps(ticks):
     return steps
 
 
-def estimate(image, ticks):
+def estimate(image, ticks, *, contact_pointers=True, scale_only=False):
     steps = _steps(ticks)
     if image is None or image.ndim != 3 or min(image.shape[:2]) < 120:
         raise NeedleUncertain('表盘照片过小或无效')
@@ -35,11 +35,16 @@ def estimate(image, ticks):
         raise NeedleUncertain('需要未经缩放的正方形表盘裁剪图')
     radius = min(height,width)/(2*1.12)
     cx,cy = width/2,height/2
-    gray = cv2.GaussianBlur(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY),(3,3),0).astype(np.float32)
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    gray = cv2.GaussianBlur(gray,(3,3),0).astype(np.float32)
     if gray.mean() < 20 or gray.mean() > 240:
         raise NeedleUncertain('图像亮度异常')
     if cv2.Laplacian(gray, cv2.CV_32F).var() < 12:
         raise NeedleUncertain('图像过于模糊')
+    if scale_only:
+        gray = cv2.createCLAHE(clipLimit=1.7, tileGridSize=(8, 8)).apply(
+            cv2.cvtColor(image, cv2.COLOR_BGR2GRAY))
+        gray = cv2.GaussianBlur(gray, (3, 3), 0).astype(np.float32)
     rr=np.arange(.35*radius,.75*radius,1)
     scores=[]
     for angle in range(360):
@@ -53,6 +58,11 @@ def estimate(image, ticks):
         scores.append(float(np.mean(np.clip(delta,0,150))))
     peaks=[(v,i) for i,v in enumerate(scores) if v>=scores[(i-1)%360] and v>scores[(i+1)%360]]
     peaks.sort(reverse=True)
+    if scale_only:
+        # The fixed mechanism below the scale is not a pressure pointer.
+        # Use this only with the C gauge's separately calibrated dial angles.
+        peaks = [(score, angle) for score, angle in peaks
+                 if (angle - ticks[0]) % 360 <= steps[-1]]
     if not peaks or peaks[0][0] < 30:
         raise NeedleUncertain('未找到足够清晰的黑色指针候选')
     score,angle=peaks[0]
@@ -87,10 +97,10 @@ def estimate(image, ticks):
         return error
     # Never silently throw away a candidate near the contacts: the measured
     # needle may be superimposed there, including exactly at a boundary.
-    if any(distance(angle,t) <= 12 for t in (ticks[1],ticks[4])):
+    if contact_pointers and any(distance(angle,t) <= 12 for t in (ticks[1],ticks[4])):
         raise uncertain('指针候选靠近设定针，可能重合，不能排除')
     eligible=[(s,a) for s,a in peaks[1:] if distance(a,angle)>14 and
-              all(distance(a,t)>12 for t in (ticks[1],ticks[4]))]
+              (not contact_pointers or all(distance(a,t)>12 for t in (ticks[1],ticks[4])))]
     if eligible and eligible[0][0] >= score*.85:
         raise uncertain('多个指针候选强度接近，无法确认黑针')
     position=(angle-ticks[0])%360

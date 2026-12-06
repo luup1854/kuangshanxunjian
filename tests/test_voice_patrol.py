@@ -41,7 +41,8 @@ class VoicePatrolTests(unittest.TestCase):
                         patch('patrol.dynamic_inspection_handlers', return_value=(None,)*5),
                         patch('patrol.NosRobotClient.connect'),
                         patch('patrol.LiveRobot'),
-                        patch('three_gauge_patrol.run_three_gauge_patrol')]
+                        patch('three_gauge_patrol.run_three_gauge_patrol'),
+                        patch('gauge_cv_runtime.validate_c_calibration')]
         self.mocks = [p.start() for p in self.patches]
         self.addCleanup(lambda: [p.stop() for p in reversed(self.patches)])
         self.store = self.mocks[2].return_value

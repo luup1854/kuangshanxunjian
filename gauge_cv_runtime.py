@@ -8,7 +8,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from opencv_black_needle_experiment import NeedleUncertain, estimate
+from opencv_black_needle_experiment import NeedleUncertain, _steps, estimate
 
 CALIBRATION_FILE = Path(__file__).resolve().parent / 'gauge_calibration.json'
 # Experimental visual similarity cutoff, not a probability or accuracy rate.
@@ -21,6 +21,38 @@ class CandidateUncertain(NeedleUncertain):
     def __init__(self, message, candidate):
         super().__init__(message)
         self.candidate = candidate
+
+
+def validate_c_calibration(context):
+    """Require a separate C reference and scale before starting a live route."""
+    files = [CALIBRATION_FILE, *sorted(CALIBRATION_FILE.parent.glob('gauge_calibration_*.json'))]
+    matches = []
+    for path in files:
+        try:
+            config = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as exc:
+            raise NeedleUncertain('无法读取表盘配置') from exc
+        if all(context.get(key) == config.get(key) for key in ('map_name', 'map_id', 'route_name')):
+            matches.append((path, config))
+    if len(matches) != 1:
+        raise NeedleUncertain('当前地图和路线缺少唯一的表盘配置')
+    path, config = matches[0]
+    spec = config.get('gauges', {}).get('C')
+    if not isinstance(spec, dict) or spec.get('verified') is not False:
+        raise NeedleUncertain('C 点防爆表缺少参考图及刻度配置')
+    try:
+        minimum, maximum = Decimal(str(spec['minimum'])), Decimal(str(spec['maximum']))
+        ticks = spec['ticks_deg']
+        if (not minimum.is_finite() or not maximum.is_finite() or minimum != 0 or maximum != Decimal('0.1')
+                or spec['unit'] != 'MPa' or len(ticks) != 6
+                or any(type(v) not in (int, float) or not math.isfinite(v) or not 0 <= v < 360 for v in ticks)):
+            raise ValueError('invalid scale')
+        _steps(ticks)
+        reference = (path.parent / spec['reference']).resolve()
+        if hashlib.sha256(reference.read_bytes()).hexdigest() != spec['reference_sha256']:
+            raise ValueError('reference mismatch')
+    except (KeyError, TypeError, ValueError, ArithmeticError, OSError) as exc:
+        raise NeedleUncertain('C 点防爆表量程、刻度或参考图配置无效') from exc
 
 
 def _align_gauge(reference, image):
@@ -177,11 +209,27 @@ def evaluate(point, image, context, calibration_file=CALIBRATION_FILE, *, aligne
             raise OSError('对齐后的表盘图保存失败')
         alignment['aligned_image_path'] = str(Path(aligned_output).resolve())
     try:
-        reading = estimate(aligned, ticks)
+        reading = estimate(aligned, ticks, scale_only=True) if point == 'C' else estimate(aligned, ticks)
     except NeedleUncertain as exc:
         exc.alignment = alignment
         raise
     value = Decimal(str(reading['value_mpa_estimate']))
+    if point == 'C':
+        try:
+            minimum = Decimal(str(spec['minimum']))
+            maximum = Decimal(str(spec['maximum']))
+            unit = spec['unit']
+            if not minimum.is_finite() or not maximum.is_finite() or minimum != 0 or maximum != Decimal('0.1') or unit != 'MPa':
+                raise ValueError('invalid range')
+        except (KeyError, ValueError, ArithmeticError) as exc:
+            raise NeedleUncertain('C 点防爆表缺少有效量程和单位') from exc
+        value = minimum + value * (maximum - minimum)
+        return {'status': 'candidate_unverified', 'confirmed': False, 'checks_passed': True,
+                'source': 'opencv_estimate', 'value': float(value), 'unit': unit,
+                'pressure_state': 'normal' if Decimal('0.02') <= value <= Decimal('0.08') else 'abnormal',
+                'gauge_type': '防爆压力表', 'opencv': reading, 'alignment': alignment,
+                'template_check': pose, 'calibration_verified': False,
+                'calibration_file': str(selected_file.resolve())}
     candidate = {'value': float(value), 'unit': 'MPa',
                  'angle_deg': reading.get('angle_deg'), 'confirmed': False,
                  'source': 'opencv_estimate', 'opencv': reading,

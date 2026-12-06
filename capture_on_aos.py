@@ -53,6 +53,12 @@ def shared_capture_command(duration=8):
     return aos_ssh_command() + [shlex.join(remote)]
 
 
+def open_shared_capture(duration=30):
+    """Open a time-limited vendor shared stream for a no-motion audio test."""
+    return subprocess.Popen(shared_capture_command(duration), stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, bufsize=0)
+
+
 def probe_shared(duration=8, *, command=None):
     """Count shared-stream bytes only; do not save or interpret microphone audio."""
     if type(duration) is not int or not 1 <= duration <= 30:

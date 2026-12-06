@@ -1,17 +1,22 @@
 """Offline one-shot spoken patrol trigger; never commands the robot itself."""
 
 import argparse
+import array
+import io
 import math
 import os
 from pathlib import Path
 import selectors
+import shlex
 import subprocess
 import sys
 import time
+import wave
 
 import numpy as np
 
-from capture_on_aos import SAMPLE_RATE, open_capture
+from capture_on_aos import SAMPLE_RATE, open_capture, open_shared_capture
+from play_on_aos import DEFAULT_DEVICE, aos_ssh_command
 
 ROOT = Path(__file__).resolve().parent
 MODEL_DIR = ROOT / '.voice' / 'sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01'
@@ -23,6 +28,29 @@ DEFAULT_GAIN = 4.0
 
 class VoiceTriggerError(RuntimeError):
     """The microphone or offline keyword detector cannot be used."""
+
+
+def play_listening_cue():
+    """Play one quiet, short tone without changing the device mixer volume."""
+    duration = 0.16
+    count = int(SAMPLE_RATE * duration)
+    ramp = int(SAMPLE_RATE * 0.02)
+    samples = array.array('h', (
+        int(1200 * min(1.0, i / ramp, (count - 1 - i) / ramp)
+            * math.sin(2 * math.pi * 800 * i / SAMPLE_RATE))
+        for i in range(count)
+    ))
+    if sys.byteorder != 'little':
+        samples.byteswap()
+    data = io.BytesIO()
+    with wave.open(data, 'wb') as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(SAMPLE_RATE)
+        wav.writeframes(samples.tobytes())
+    command = aos_ssh_command() + [shlex.join(['aplay', '-q', '-D', DEFAULT_DEVICE])]
+    subprocess.run(command, input=data.getvalue(), stdout=subprocess.DEVNULL,
+                   stderr=subprocess.PIPE, check=True, timeout=8)
 
 
 def make_spotter():
@@ -69,7 +97,7 @@ def _close_capture(process):
 
 
 def wait_for_start(*, spotter_factory=None, capture_factory=None, stall_timeout=8.0,
-                   gain=DEFAULT_GAIN, on_ready=None):
+                   gain=DEFAULT_GAIN, on_ready=None, before_ready=None):
     """Listen once and return True only for the exact configured keyword.
 
     Audio is decoded from the AOS SSH stream in memory, never saved. No audio
@@ -91,6 +119,8 @@ def wait_for_start(*, spotter_factory=None, capture_factory=None, stall_timeout=
             last_data = time.monotonic()
             pending = b''
             ready_announced = False
+            cue_started = False
+            ready_after = None
             while True:
                 if not selector.select(timeout=0.5):
                     if process.poll() is not None:
@@ -106,6 +136,16 @@ def wait_for_start(*, spotter_factory=None, capture_factory=None, stall_timeout=
                 usable = len(data) & ~1
                 pending = data[usable:]
                 if not usable:
+                    continue
+                if not cue_started:
+                    cue_started = True
+                    if before_ready is not None:
+                        before_ready()
+                        # Discard the prompt and its echo before accepting speech.
+                        ready_after = time.monotonic() + 0.35
+                        last_data = time.monotonic()
+                        continue
+                if ready_after is not None and time.monotonic() < ready_after:
                     continue
                 if not ready_announced:
                     if on_ready is not None:
@@ -132,19 +172,39 @@ def main(argv=None):
                         help='监听指定口令，识别到后退出；Ctrl+C 停止')
     parser.add_argument('--gain', type=float, default=DEFAULT_GAIN,
                         help='音频数字增益，1 到 8 倍，默认 4 倍')
+    parser.add_argument('--source', choices=('candidate', 'vendor-shared'), default='candidate',
+                        help='vendor-shared 只供原厂共享音频的无运动测试，最多监听 30 秒')
+    parser.add_argument('--no-beep', action='store_true', help='测试时关闭开始收听提示音')
     args = parser.parse_args(argv)
     try:
         print('仅测试录音识别，不会启动巡检。正在准备模型和录音设备……', flush=True)
         def announce_ready():
             print('正在监听：开始矿山巡检；Ctrl+C 退出。', flush=True)
-        if wait_for_start(gain=args.gain, on_ready=announce_ready):
+        options = {'gain': args.gain, 'on_ready': announce_ready}
+        if not args.no_beep:
+            def cue():
+                try:
+                    play_listening_cue()
+                except (OSError, subprocess.SubprocessError):
+                    print('提示音播放失败，请以终端“正在监听”为准。', file=sys.stderr, flush=True)
+            options['before_ready'] = cue
+        if args.source == 'vendor-shared':
+            print('原厂共享流按 16 kHz 单声道 16 位格式试验，尚需现场验证。', flush=True)
+            options['capture_factory'] = open_shared_capture
+        if wait_for_start(**options):
             print('已识别口令，录音已停止。', flush=True)
             return 0
         return 1
     except KeyboardInterrupt:
         print('\n已停止监听。', file=sys.stderr)
         return 130
-    except (VoiceTriggerError, OSError, RuntimeError) as exc:
+    except VoiceTriggerError as exc:
+        if args.source == 'vendor-shared' and str(exc) in ('AOS 录音流已结束', 'AOS 录音连接已断开'):
+            print('语音测试结束或共享音频中断：未识别到口令；如提前结束，请检查音频连接。', file=sys.stderr)
+            return 1
+        print(f'语音测试失败：{exc}', file=sys.stderr)
+        return 1
+    except (OSError, RuntimeError) as exc:
         print(f'语音测试失败：{exc}', file=sys.stderr)
         return 1
 

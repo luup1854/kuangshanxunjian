@@ -1,4 +1,7 @@
 import unittest
+import json
+import hashlib
+import tempfile
 from unittest.mock import patch
 from pathlib import Path
 
@@ -27,6 +30,26 @@ class OpenCVRuntimeTests(unittest.TestCase):
                 self.assertFalse(out['confirmed'])
                 self.assertFalse(out['calibration_verified'])
                 self.assertEqual(out['unit'], 'MPa')
+
+    def test_c_uses_its_own_scale_and_contact_pointer_checks(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            reference = root / 'c.jpg'
+            self.assertTrue(cv2.imwrite(str(reference), self.b))
+            spec = {'verified': False, 'ticks_deg': [225, 279, 333, 27, 81, 135],
+                    'minimum': 0, 'maximum': 0.1, 'unit': 'MPa', 'reference': 'c.jpg',
+                    'reference_sha256': hashlib.sha256(reference.read_bytes()).hexdigest()}
+            config = root / 'calibration.json'
+            config.write_text(json.dumps({**CTX, 'gauges': {'C': spec}}), encoding='utf-8')
+            with patch('gauge_cv_runtime._align_gauge', return_value=(self.b, {})), \
+                 patch('gauge_cv_runtime._template_pose', return_value={}), \
+                 patch('gauge_cv_runtime.estimate', return_value={'value_mpa_estimate': 0.42}) as needle:
+                result = evaluate('C', self.b, CTX, calibration_file=config)
+            self.assertAlmostEqual(result['value'], 0.042)
+            self.assertEqual(result['unit'], 'MPa')
+            self.assertEqual(result['pressure_state'], 'normal')
+            self.assertFalse(result['confirmed'])
+            self.assertEqual(needle.call_args.kwargs, {'scale_only': True})
 
     def test_other_gauge_and_rotated_gauge_are_rejected(self):
         with self.assertRaises(NeedleUncertain):
