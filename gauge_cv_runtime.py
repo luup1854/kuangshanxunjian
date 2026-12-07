@@ -23,8 +23,15 @@ class CandidateUncertain(NeedleUncertain):
         self.candidate = candidate
 
 
+def _reading_mode(config):
+    mode = config.get('reading_mode', 'reference')
+    if mode not in ('reference', 'direct'):
+        raise NeedleUncertain('读表方式须为 reference 或 direct')
+    return mode
+
+
 def validate_c_calibration(context):
-    """Require a separate C reference and scale before starting a live route."""
+    """Require C's scale and, in reference mode, its reference image."""
     files = [CALIBRATION_FILE, *sorted(CALIBRATION_FILE.parent.glob('gauge_calibration_*.json'))]
     matches = []
     for path in files:
@@ -37,9 +44,10 @@ def validate_c_calibration(context):
     if len(matches) != 1:
         raise NeedleUncertain('当前地图和路线缺少唯一的表盘配置')
     path, config = matches[0]
+    mode = _reading_mode(config)
     spec = config.get('gauges', {}).get('C')
     if not isinstance(spec, dict) or spec.get('verified') is not False:
-        raise NeedleUncertain('C 点防爆表缺少参考图及刻度配置')
+        raise NeedleUncertain('C 点防爆表缺少刻度配置')
     try:
         minimum, maximum = Decimal(str(spec['minimum'])), Decimal(str(spec['maximum']))
         ticks = spec['ticks_deg']
@@ -48,9 +56,10 @@ def validate_c_calibration(context):
                 or any(type(v) not in (int, float) or not math.isfinite(v) or not 0 <= v < 360 for v in ticks)):
             raise ValueError('invalid scale')
         _steps(ticks)
-        reference = (path.parent / spec['reference']).resolve()
-        if hashlib.sha256(reference.read_bytes()).hexdigest() != spec['reference_sha256']:
-            raise ValueError('reference mismatch')
+        if mode == 'reference':
+            reference = (path.parent / spec['reference']).resolve()
+            if hashlib.sha256(reference.read_bytes()).hexdigest() != spec['reference_sha256']:
+                raise ValueError('reference mismatch')
     except (KeyError, TypeError, ValueError, ArithmeticError, OSError) as exc:
         raise NeedleUncertain('C 点防爆表量程、刻度或参考图配置无效') from exc
 
@@ -188,30 +197,37 @@ def evaluate(point, image, context, calibration_file=CALIBRATION_FILE, *, aligne
     if len(matches) != 1:
         raise NeedleUncertain('当前地图或路线不匹配表盘参考配置，或存在重复配置')
     selected_file, config = matches[0]
+    mode = _reading_mode(config)
     spec = config.get('gauges', {}).get(point)
     if not isinstance(spec, dict) or spec.get('verified') is not False:
         raise NeedleUncertain('缺少未验证试验配置，无法读取')
     ticks = spec.get('ticks_deg')
     if not isinstance(ticks, list) or any(type(t) not in (int, float) for t in ticks):
         raise NeedleUncertain('缺少表盘刻度角度')
-    reference_path = (selected_file.parent / spec.get('reference', '')).resolve()
+    details = {'reading_mode': mode}
+    options = {'scale_only': True} if point == 'C' else {}
+    if mode == 'direct':
+        options['direct_crop'] = True
+    else:
+        reference_path = (selected_file.parent / spec.get('reference', '')).resolve()
+        try:
+            reference_bytes = reference_path.read_bytes()
+        except FileNotFoundError as exc:
+            raise NeedleUncertain('缺少表盘参考图片') from exc
+        if hashlib.sha256(reference_bytes).hexdigest() != spec.get('reference_sha256'):
+            raise NeedleUncertain('表盘参考图片与配置不一致')
+        ref = cv2.imdecode(np.frombuffer(reference_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+        image, alignment = _align_gauge(ref, image)
+        details.update(alignment=alignment, template_check=_template_pose(ref, image))
+        if aligned_output is not None:
+            if not cv2.imwrite(str(aligned_output), image):
+                raise OSError('对齐后的表盘图保存失败')
+            alignment['aligned_image_path'] = str(Path(aligned_output).resolve())
     try:
-        reference_bytes = reference_path.read_bytes()
-    except FileNotFoundError as exc:
-        raise NeedleUncertain('缺少表盘参考图片') from exc
-    if hashlib.sha256(reference_bytes).hexdigest() != spec.get('reference_sha256'):
-        raise NeedleUncertain('表盘参考图片与配置不一致')
-    ref = cv2.imdecode(np.frombuffer(reference_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
-    aligned, alignment = _align_gauge(ref, image)
-    pose = _template_pose(ref, aligned)
-    if aligned_output is not None:
-        if not cv2.imwrite(str(aligned_output), aligned):
-            raise OSError('对齐后的表盘图保存失败')
-        alignment['aligned_image_path'] = str(Path(aligned_output).resolve())
-    try:
-        reading = estimate(aligned, ticks, scale_only=True) if point == 'C' else estimate(aligned, ticks)
+        reading = estimate(image, ticks, **options)
     except NeedleUncertain as exc:
-        exc.alignment = alignment
+        if mode == 'reference':
+            exc.alignment = alignment
         raise
     value = Decimal(str(reading['value_mpa_estimate']))
     if point == 'C':
@@ -227,13 +243,11 @@ def evaluate(point, image, context, calibration_file=CALIBRATION_FILE, *, aligne
         return {'status': 'candidate_unverified', 'confirmed': False, 'checks_passed': True,
                 'source': 'opencv_estimate', 'value': float(value), 'unit': unit,
                 'pressure_state': 'normal' if Decimal('0.02') <= value <= Decimal('0.08') else 'abnormal',
-                'gauge_type': '防爆压力表', 'opencv': reading, 'alignment': alignment,
-                'template_check': pose, 'calibration_verified': False,
-                'calibration_file': str(selected_file.resolve())}
+                'gauge_type': '防爆压力表', 'opencv': reading, 'calibration_verified': False,
+                'calibration_file': str(selected_file.resolve()), **details}
     candidate = {'value': float(value), 'unit': 'MPa',
                  'angle_deg': reading.get('angle_deg'), 'confirmed': False,
-                 'source': 'opencv_estimate', 'opencv': reading,
-                 'template_check': pose, 'alignment': alignment}
+                 'source': 'opencv_estimate', 'opencv': reading, **details}
     # Explicit demonstration margin; not an experimentally established error bound.
     guard = Decimal(str(config.get('guard_mpa', '0.1')))
     if not Decimal('0.1') <= guard < Decimal('0.3'):
@@ -243,7 +257,7 @@ def evaluate(point, image, context, calibration_file=CALIBRATION_FILE, *, aligne
     return {'status':'candidate_unverified', 'confirmed':False, 'checks_passed':True,
             'source':'opencv_estimate', 'value':float(value), 'unit':'MPa',
             'pressure_state':'normal' if Decimal('0.2') <= value <= Decimal('0.8') else 'abnormal',
-            'opencv':reading, 'template_check':pose, 'alignment':alignment,
+            'opencv':reading, **details,
             'calibration_verified':False, 'guard_mpa':float(guard),
             'calibration_file': str(selected_file.resolve()),
             'warning':'刻度角为未经验证的试验假设，保护区并非误差上限，结果不能用于安全判断'}

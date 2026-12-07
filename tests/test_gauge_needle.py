@@ -25,6 +25,13 @@ def synthetic(needle):
 
 
 class OpenCVNeedleExperimentTests(unittest.TestCase):
+    def test_direct_crop_can_read_the_zero_needle_next_to_the_scale_start(self):
+        image = synthetic(223)
+        cv2.line(image, (112, 112), (112, 194), (0, 0, 0), 8)
+        result = estimate(image, TICKS, direct_crop=True)
+        self.assertAlmostEqual(result['value_mpa_estimate'], 0, delta=.01)
+        self.assertFalse(result['confirmed'])
+
     def test_c_ignores_mechanism_outside_scale(self):
         for angle in (225, 315, 357, 27, 120):
             with self.subTest(angle=angle):

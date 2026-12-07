@@ -1,7 +1,7 @@
 """OpenCV pressure-gauge research only: unverified candidate, never controls patrol.
 
-Angles are clockwise from 12 o'clock. Supply six *visually calibrated* tick
-angles separately for each gauge; image rotation/perspective invalidates them.
+Angles are clockwise from 12 o'clock. Supply six tick angles separately for
+each gauge. For a direct crop the angles assume a nearly upright dial.
 """
 import argparse
 import json
@@ -16,6 +16,9 @@ class NeedleUncertain(ValueError):
     pass
 
 
+DIRECT_END_TOLERANCE_DEG = 4
+
+
 def _steps(ticks):
     if len(ticks) != 6 or any(not math.isfinite(t) or not 0 <= t < 360 for t in ticks):
         raise NeedleUncertain('需要提供 0 到 1 MPa 共六个已标定刻度方向')
@@ -25,8 +28,18 @@ def _steps(ticks):
     return steps
 
 
-def estimate(image, ticks, *, contact_pointers=True, scale_only=False):
+def estimate(image, ticks, *, contact_pointers=True, scale_only=False, direct_crop=False):
     steps = _steps(ticks)
+
+    def scale_position(angle):
+        position = (angle - ticks[0]) % 360
+        if direct_crop:
+            if position >= 360 - DIRECT_END_TOLERANCE_DEG:
+                return 0
+            if steps[-1] < position <= steps[-1] + DIRECT_END_TOLERANCE_DEG:
+                return steps[-1]
+        return position
+
     if image is None or image.ndim != 3 or min(image.shape[:2]) < 120:
         raise NeedleUncertain('表盘照片过小或无效')
     height,width = image.shape[:2]
@@ -58,11 +71,10 @@ def estimate(image, ticks, *, contact_pointers=True, scale_only=False):
         scores.append(float(np.mean(np.clip(delta,0,150))))
     peaks=[(v,i) for i,v in enumerate(scores) if v>=scores[(i-1)%360] and v>scores[(i+1)%360]]
     peaks.sort(reverse=True)
-    if scale_only:
-        # The fixed mechanism below the scale is not a pressure pointer.
-        # Use this only with the C gauge's separately calibrated dial angles.
+    if scale_only or direct_crop:
+        # Exclude the fixed mechanism below the scale from the needle search.
         peaks = [(score, angle) for score, angle in peaks
-                 if (angle - ticks[0]) % 360 <= steps[-1]]
+                 if scale_position(angle) <= steps[-1]]
     if not peaks or peaks[0][0] < 30:
         raise NeedleUncertain('未找到足够清晰的黑色指针候选')
     score,angle=peaks[0]
@@ -79,7 +91,7 @@ def estimate(image, ticks, *, contact_pointers=True, scale_only=False):
             break
         if any(distance(diagnostic_angle, tick) <= 12 for tick in (ticks[1], ticks[4])):
             continue
-        diagnostic_pos = (diagnostic_angle - ticks[0]) % 360
+        diagnostic_pos = scale_position(diagnostic_angle)
         index = next((i for i in range(5) if steps[i] <= diagnostic_pos <= steps[i+1]), None)
         if index is None:
             continue
@@ -103,7 +115,7 @@ def estimate(image, ticks, *, contact_pointers=True, scale_only=False):
               (not contact_pointers or all(distance(a,t)>12 for t in (ticks[1],ticks[4])))]
     if eligible and eligible[0][0] >= score*.85:
         raise uncertain('多个指针候选强度接近，无法确认黑针')
-    position=(angle-ticks[0])%360
+    position=scale_position(angle)
     if position>steps[-1]:
         raise uncertain('指针候选超出已标定的量程弧线')
     i=next((i for i in range(5) if steps[i] <= position <= steps[i+1]),None)

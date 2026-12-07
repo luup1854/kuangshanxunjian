@@ -45,7 +45,7 @@ class D435InspectionTests(unittest.TestCase):
         return respond
 
     def test_one_complete_circle_is_cropped(self):
-        with patch('d435_inspection._yellow_box', return_value=(20, 240, 260, 50)), \
+        with patch('d435_inspection._yellow_boxes', return_value=[(20, 240, 260, 50)]), \
              patch('d435_inspection._circle_quality', return_value=True), \
              patch('d435_inspection.cv2.HoughCircles', return_value=np.array([[[150, 150, 90]]], dtype=float)):
             crop, info = single_gauge(self.image)
@@ -56,11 +56,19 @@ class D435InspectionTests(unittest.TestCase):
         for circles in (np.array([[[100, 180, 60], [220, 180, 55]]], dtype=float),
                         np.array([[[20, 180, 60]]], dtype=float), None):
             with self.subTest(circles=repr(circles)), \
-                 patch('d435_inspection._yellow_box', return_value=(20, 240, 260, 50)), \
+                 patch('d435_inspection._yellow_boxes', return_value=[(20, 240, 260, 50)]), \
                  patch('d435_inspection._circle_quality', return_value=True), \
                  patch('d435_inspection.cv2.HoughCircles', return_value=circles):
                 with self.assertRaises(ObservationError):
                     single_gauge(self.image)
+
+    def test_complete_circle_at_top_can_use_padding_outside_its_rim(self):
+        with patch('d435_inspection._yellow_boxes', return_value=[(20, 128, 260, 150)]), \
+             patch('d435_inspection._circle_quality', return_value=True), \
+             patch('d435_inspection.cv2.HoughCircles', return_value=np.array([[[150, 66, 62]]])):
+            crop, info = single_gauge(self.image)
+        self.assertEqual(crop.shape, (138, 138, 3))
+        self.assertEqual(info['edge_padding_px']['top'], 3)
 
     def test_gauge_is_local_opencv_without_qwen_and_retains_photo(self):
         candidate = {'status':'candidate_unverified', 'confirmed':False, 'checks_passed':True,
@@ -136,6 +144,33 @@ class D435InspectionTests(unittest.TestCase):
         cv2.circle(image, (750, 440), 60, (0, 0, 0), 4)
         with self.assertRaisesRegex(ObservationError, '不唯一'):
             single_gauge(image)
+
+    def test_two_boxes_require_only_one_usable_dial(self):
+        image = np.full((800, 1200, 3), 80, dtype=np.uint8)
+        for left, right in ((140, 480), (700, 1040)):
+            cv2.rectangle(image, (left, 500), (right, 750), (0, 220, 255), -1)
+
+        cv2.circle(image, (330, 435), 65, (245, 245, 245), -1)
+        cv2.circle(image, (330, 435), 65, (0, 0, 0), 4)
+        _, info = single_gauge(image)
+        self.assertLess(abs(info['center_x'] - 330), 10)
+        self.assertLess(abs(info['yellow_box']['x'] - 140), 10)
+        self.assertEqual(info['yellow_box_count'], 2)
+
+        cv2.circle(image, (870, 435), 65, (245, 245, 245), -1)
+        cv2.circle(image, (870, 435), 65, (0, 0, 0), 4)
+        with self.assertRaisesRegex(ObservationError, '表盘不唯一'):
+            single_gauge(image)
+
+    def test_dial_in_shade_is_cropped_when_its_rim_is_complete(self):
+        image = np.full((800, 1200, 3), 80, dtype=np.uint8)
+        cv2.rectangle(image, (250, 500), (950, 750), (0, 220, 255), -1)
+        cv2.circle(image, (600, 431), 69, (123, 123, 123), -1)
+        cv2.circle(image, (600, 431), 69, (20, 20, 20), 4)
+        crop, geometry = single_gauge(image)
+        self.assertLess(abs(geometry['center_x'] - 600), 5)
+        self.assertLess(abs(geometry['center_y'] - 431), 5)
+        self.assertGreater(crop.shape[0], 140)
 
     def test_real_run_boxes_select_correct_gauge_if_images_are_available(self):
         root = Path(__file__).parent.parent / 'runs/20261127-173226-0eosx9yk'

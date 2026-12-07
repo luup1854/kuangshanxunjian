@@ -7,7 +7,7 @@ from pathlib import Path
 
 import cv2
 
-from gauge_cv_runtime import CandidateUncertain, NeedleUncertain, _align_gauge, _template_pose, evaluate
+from gauge_cv_runtime import CandidateUncertain, NeedleUncertain, _align_gauge, _template_pose, evaluate, validate_c_calibration
 from gauge_needle import estimate
 
 CTX = {'map_name':'roll_test-20261126-092516', 'map_id':0, 'route_name':'GaugeTest'}
@@ -50,6 +50,24 @@ class OpenCVRuntimeTests(unittest.TestCase):
             self.assertEqual(result['pressure_state'], 'normal')
             self.assertFalse(result['confirmed'])
             self.assertEqual(needle.call_args.kwargs, {'scale_only': True})
+
+    def test_direct_route_reads_a_c_crop_without_any_reference_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            config = root / 'gauge_calibration.json'
+            spec = {'verified': False, 'ticks_deg': [220, 275, 330, 25, 80, 135],
+                    'minimum': 0, 'maximum': 0.1, 'unit': 'MPa'}
+            config.write_text(json.dumps({**CTX, 'reading_mode': 'direct', 'gauges': {'C': spec}}), encoding='utf-8')
+            with patch('gauge_cv_runtime.CALIBRATION_FILE', config):
+                validate_c_calibration(CTX)
+            crop = cv2.imread('gauge_calibration/c-reference-new1130.png')
+            output = root / 'aligned.png'
+            result = evaluate('C', crop, CTX, calibration_file=config, aligned_output=output)
+        self.assertEqual(result['reading_mode'], 'direct')
+        self.assertAlmostEqual(result['value'], 0.0, delta=.004)
+        self.assertFalse(result['confirmed'])
+        self.assertNotIn('alignment', result)
+        self.assertNotIn('template_check', result)
 
     def test_other_gauge_and_rotated_gauge_are_rejected(self):
         with self.assertRaises(NeedleUncertain):

@@ -650,7 +650,7 @@ def dynamic_inspection_handlers(journal, live, *, c_gauge=False, historical_imag
                     recoverable = {
                         "capture": ("D435i 取图失败", "D435i 未返回有效 JPG", "输入或相机输出缺少 JPG 标记"),
                         "image_quality": ("相机画面过暗", "相机画面过亮", "无法读取 D435i 彩色照片"),
-                        "crop": ("无法读取 D435i 彩色照片", "未找到唯一的黄色箱子", "黄色箱子上方未找到",
+                        "crop": ("无法读取 D435i 彩色照片", "未找到黄色箱子", "黄色箱子上方未找到",
                                  "黄色箱子上方表盘不唯一", "候选表盘靠近画面边缘"),
                         "recognition": ("表盘外观或刻度朝向", "表盘照片过小", "图像亮度异常", "图像过于模糊",
                                         "未找到足够清晰的黑色指针", "指针候选", "多个指针候选"),

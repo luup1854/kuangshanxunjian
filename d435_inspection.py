@@ -126,8 +126,8 @@ def _describe_scene(client, image, directory, result):
         image_to_send = attempt_dir / 'qwen-input.jpg' if response.image_bytes is not None else image
 
 
-def _yellow_box(image):
-    """Locate exactly one substantial yellow enclosure; reject ambiguity.
+def _yellow_boxes(image):
+    """Locate substantial yellow enclosures that could support a gauge.
 
     A long vertical opening suppresses the yellow horizontal pipes. Determine
     the box top from dense horizontal rows, since a vertical pipe may touch it.
@@ -155,41 +155,22 @@ def _yellow_box(image):
         if len(dense) < small.shape[0] * 0.1:
             continue
         boxes.append((2*x, 2*int(dense[0]), 2*w, 2*(int(dense[-1])-int(dense[0])+1)))
-    if len(boxes) != 1:
-        raise ObservationError('未找到唯一的黄色箱子，无法定位上方表盘')
-    return boxes[0]
+    return boxes
 
 
-def _white_fraction(hsv, x, y, radius):
-    height, width = hsv.shape[:2]
-    if x-radius < 0 or y-radius < 0 or x+radius >= width or y+radius >= height:
-        return 0.0
-    yy, xx = np.ogrid[-radius:radius, -radius:radius]
-    disk = xx*xx + yy*yy <= (0.65*radius)**2
-    area = hsv[y-radius:y+radius, x-radius:x+radius]
-    return float(np.mean((area[:, :, 2][disk] > 170) & (area[:, :, 1][disk] < 100)))
+_RIM_ANGLES = np.linspace(0, 2 * np.pi, 360, endpoint=False)
+_RIM_X, _RIM_Y = np.cos(_RIM_ANGLES), np.sin(_RIM_ANGLES)
 
 
-def _circle_quality(hsv, edges, x, y, radius):
-    """Check for a mostly light, low-saturation disk and continuous outer rim."""
-    height, width = hsv.shape[:2]
-    if _white_fraction(hsv, x, y, radius) < 0.70:
-        return False
-    theta = np.linspace(0, 2*np.pi, 360, endpoint=False)
-    xs = np.clip(np.rint(x + radius*np.cos(theta)).astype(int), 0, width-1)
-    ys = np.clip(np.rint(y + radius*np.sin(theta)).astype(int), 0, height-1)
-    rim_fraction = float(np.mean(edges[ys, xs] > 0))
-    return rim_fraction >= 0.80
+def _circle_quality(edges, x, y, radius):
+    """Check the circular rim independently of the brightness of the dial."""
+    xs = np.rint(x + radius * _RIM_X).astype(int)
+    ys = np.rint(y + radius * _RIM_Y).astype(int)
+    return np.mean(edges[ys, xs] > 0) >= 0.80
 
 
-def _refine_circle(hsv, edges, x, y, radius):
-    """Locally correct a coarse Hough circle while retaining the same quality gates.
-
-    Searching a small bounded neighbourhood is not evidence of gauge identity.
-    Distinct qualifying dials are still rejected by the caller.
-    """
-    if _white_fraction(hsv, x, y, radius) < 0.70:
-        return None
+def _refine_circle(edges, gradients, x, y, radius):
+    """Correct a coarse Hough circle using the direction of the rim edges."""
     delta = np.arange(-12, 13, 2)
     dx, dy, dr = np.meshgrid(delta, delta, delta, indexing='ij')
     dx, dy, dr = (a.ravel() for a in (dx, dy, dr))
@@ -200,67 +181,99 @@ def _refine_circle(hsv, edges, x, y, radius):
     xc, yc, rr, dx, dy, dr = (a[inside] for a in (xc, yc, rr, dx, dy, dr))
     if not len(rr):
         return None
-    theta = np.linspace(0, 2*np.pi, 360, endpoint=False)
-    xs = np.rint(xc[:, None] + rr[:, None] * np.cos(theta)).astype(np.int32)
-    ys = np.rint(yc[:, None] + rr[:, None] * np.sin(theta)).astype(np.int32)
+    xs = np.rint(xc[:, None] + rr[:, None] * _RIM_X).astype(np.int32)
+    ys = np.rint(yc[:, None] + rr[:, None] * _RIM_Y).astype(np.int32)
     rims = np.mean(edges[ys, xs] > 0, axis=1)
     # Prefer a nearby fit when multiple edge circles are similarly plausible.
     merit = rims - 0.15 * (np.hypot(dx, dy) + np.abs(dr)) / radius
-    for i in np.argsort(merit)[::-1]:
-        if rims[i] < 0.80:
-            continue
-        candidate = (int(xc[i]), int(yc[i]), int(rr[i]))
-        if _circle_quality(hsv, edges, *candidate):
-            return candidate
+    supported = np.flatnonzero(rims >= 0.80)
+    grad_x, grad_y = gradients
+    for i in supported[np.argsort(merit[supported])[::-1]]:
+        # Grid lines and pipes can cross the fitted rim without following it.
+        offsets = rr[i] + np.arange(-4, 5)[:, None]
+        sample_x = np.clip(np.rint(xc[i] + offsets * _RIM_X).astype(int), 0, width - 1)
+        sample_y = np.clip(np.rint(yc[i] + offsets * _RIM_Y).astype(int), 0, height - 1)
+        gx = grad_x[sample_y, sample_x]
+        gy = grad_y[sample_y, sample_x]
+        radial = np.abs(gx * _RIM_X + gy * _RIM_Y)
+        tangent = np.abs(-gx * _RIM_Y + gy * _RIM_X)
+        if np.mean(np.any((radial >= 55) & (radial > 1.5 * tangent), axis=0)) >= 0.80:
+            return int(xc[i]), int(yc[i]), int(rr[i])
     return None
 
 
-def single_gauge(image, *, allow_gray=False):
-    """Select one light circular dial above the yellow box, or reject ambiguity."""
+def single_gauge(image):
+    """Select a unique pair of a circular dial and the yellow box beneath it."""
     if image is None or image.ndim != 3:
         raise ObservationError('无法读取 D435i 彩色照片')
     height, width = image.shape[:2]
-    bx, top, bw, bh = _yellow_box(image)
-    gray = cv2.GaussianBlur(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), (9, 9), 2)
-    found = cv2.HoughCircles(gray, cv2.HOUGH_GRADIENT, dp=1.3, minDist=100,
+    boxes = _yellow_boxes(image)
+    if not boxes:
+        raise ObservationError('未找到黄色箱子，无法定位上方表盘')
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    found = cv2.HoughCircles(cv2.GaussianBlur(gray, (9, 9), 2), cv2.HOUGH_GRADIENT, dp=1.3, minDist=100,
                              param1=100, param2=55, minRadius=50, maxRadius=250)
     if found is None:
         raise ObservationError('黄色箱子上方未找到圆形表盘')
-    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-    edges = cv2.dilate(cv2.Canny(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), 80, 160),
-                       np.ones((7, 7), np.uint8))
+    edges = cv2.dilate(cv2.Canny(gray, 80, 160), np.ones((7, 7), np.uint8))
+
+    def above_box(circle, box):
+        x, y, radius = circle
+        bx, top, bw, _ = box
+        return (bx <= x <= bx + bw and y < top and radius * 2 <= bw * 0.75 and
+                abs(y + radius - top) <= radius * 0.65)
+
     candidates = []
+    coarse = []
+    clipped = False
     for circle in found[0]:
-        x, y, radius = (int(round(value)) for value in circle)
-        if not (bx <= x <= bx+bw and y < top and radius*2 <= bw*0.75 and
-                abs(y+radius-top) <= radius*0.65):
+        initial = tuple(int(round(value)) for value in circle)
+        matches = [box for box in boxes if above_box(initial, box)]
+        if not matches:
             continue
-        initial = (x, y, radius)
-        if allow_gray:
-            theta = np.linspace(0, 2 * np.pi, 360, endpoint=False)
-            xs = np.clip(np.rint(x + radius * np.cos(theta)).astype(int), 0, width - 1)
-            ys = np.clip(np.rint(y + radius * np.sin(theta)).astype(int), 0, height - 1)
-            refined = initial if np.mean(edges[ys, xs] > 0) >= 0.8 else None
+        x, y, radius = initial
+        if x-radius < 0 or y-radius < 0 or x+radius >= width or y+radius >= height:
+            clipped = True
+            continue
+        if _circle_quality(edges, *initial):
+            candidates.extend((initial, initial, box) for box in matches)
         else:
-            refined = initial if _circle_quality(hsv, edges, *initial) else _refine_circle(hsv, edges, *initial)
-        if refined is not None:
-            rx, ry, rr = refined
-            if (bx <= rx <= bx+bw and ry < top and rr*2 <= bw*0.75 and
-                    abs(ry+rr-top) <= rr*0.65):
-                candidates.append((refined, initial))
-    if len(candidates) != 1:
-        raise ObservationError('黄色箱子上方表盘不唯一或无法定位')
-    (x, y, radius), (initial_x, initial_y, initial_radius) = candidates[0]
+            coarse.extend((initial, box) for box in matches)
+
+    # Refine tentative circles for each box that lacks a usable direct fit.
+    matched_boxes = {box for _, _, box in candidates}
+    coarse = [(circle, box) for circle, box in coarse if box not in matched_boxes]
+    if coarse and len(candidates) < 2:
+        blurred = cv2.GaussianBlur(gray, (3, 3), 0)
+        gradients = (cv2.Sobel(blurred, cv2.CV_32F, 1, 0), cv2.Sobel(blurred, cv2.CV_32F, 0, 1))
+        for initial, box in coarse:
+            refined = _refine_circle(edges, gradients, *initial)
+            if refined is not None and above_box(refined, box):
+                candidates.append((refined, initial, box))
+    if not candidates:
+        if clipped:
+            raise ObservationError('候选表盘靠近画面边缘或不完整')
+        raise ObservationError('黄色箱子上方未找到符合特征的表盘')
+    if len(candidates) > 1:
+        raise ObservationError('黄色箱子上方表盘不唯一')
+    (x, y, radius), (initial_x, initial_y, initial_radius), (bx, top, bw, bh) = candidates[0]
     margin = int(radius * 1.12)
-    if x - margin < 0 or y - margin < 0 or x + margin > width or y + margin > height:
-        raise ObservationError('候选表盘靠近画面边缘或不完整')
-    return image[y-margin:y+margin, x-margin:x+margin], {
+    left, upper, right, lower = x-margin, y-margin, x+margin, y+margin
+    crop = image[max(0, upper):min(height, lower), max(0, left):min(width, right)]
+    pads = tuple(max(0, value) for value in (-upper, lower-height, -left, right-width))
+    geometry = {
         'center_x': x, 'center_y': y, 'radius_px': radius,
         'hough_initial': {'center_x': initial_x, 'center_y': initial_y, 'radius_px': initial_radius},
         'refined': (x, y, radius) != (initial_x, initial_y, initial_radius),
         'yellow_box': {'x': bx, 'top': top, 'width': bw, 'height': bh},
+        'yellow_box_count': len(boxes),
         'warning': '黄色箱与圆形定位均为启发式，不能证明表盘身份，需现场验证',
     }
+    # Complete dials near the frame edge may only lack part of the outer margin.
+    if any(pads):
+        crop = cv2.copyMakeBorder(crop, *pads, cv2.BORDER_REPLICATE)
+        geometry['edge_padding_px'] = dict(zip(('top', 'bottom', 'left', 'right'), pads))
+    return crop, geometry
 
 
 def observe(point, output_dir, *, device=DEFAULT_DEVICE, client=None, calibration_context=None, c_gauge=False,
@@ -315,7 +328,7 @@ def observe(point, output_dir, *, device=DEFAULT_DEVICE, client=None, calibratio
             result.update(kind='scene', status='completed', checks_passed=True)
         else:
             result['stage'] = 'crop'
-            crop, geometry = single_gauge(image, allow_gray=True) if point == 'C' and c_gauge else single_gauge(image)
+            crop, geometry = single_gauge(image)
             result['crop_geometry'] = geometry
             crop_path = directory / 'gauge.jpg'
             if not cv2.imwrite(str(crop_path), crop, [cv2.IMWRITE_JPEG_QUALITY, 96]):
