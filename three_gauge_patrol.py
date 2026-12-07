@@ -1,8 +1,6 @@
-"""Dependency-injected five-point camera inspection; no live client is created.
+"""五点巡检顺序控制。导航、取图和播报由调用方传入，图像估值需要现场校准核对。"""
 
-OpenCV and Qwen outputs are estimates, not verified pressure measurements.
-The calling application must validate map, route, E reverse, and robot ownership.
-"""
+# 五点巡检流程：按 A 到 E 顺序导航、读表、播报并返航。
 
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -11,20 +9,28 @@ from uuid import uuid4
 from inspection_media import MediaError
 
 
+
+# 巡检遇到无法继续的情况时停止流程。
 class InspectionHalted(Exception):
     def __init__(self, point, stage, reason):
         self.point, self.stage, self.reason = point, stage, reason
         super().__init__(f"{point}点{stage}：{reason}")
 
 
+
+# 画面描述的语音生成失败。
 class SceneSpeechGenerationError(MediaError):
-    """Scene TTS could not be generated; no playback was attempted."""
+    """画面描述的语音生成失败，尚未开始播放。"""
 
 
+
+# 观察结果不满足当前流程要求。
 class ObservationRejected(ValueError):
-    """An observation was received but did not pass validation."""
+    """已收到观察结果，但结果未通过流程检查。"""
 
 
+
+# 把读数转换成便于边界比较的十进制数。
 def _decimal(value):
     if isinstance(value, bool):
         raise ValueError("无效数值")
@@ -37,47 +43,35 @@ def _decimal(value):
     return value
 
 
+
+# 核对播放回执是否对应本次请求且已经完成。
 def _check_receipt(receipt, request_id, label):
     if not isinstance(receipt, dict) or receipt.get("request_id") != request_id or receipt.get("status") != "completed":
         raise ValueError(f"{label}未确认本次播放完成")
 
 
+
+# 按 A、B、C、D、E 顺序运行：到点停稳、观察播报、最后返航。
 def run_three_gauge_patrol(robot, observe, speak_fixed, speak_scene, speak_issue, alarm, record, *, ensure_start, guard_band, enable_c_scene=False, c_gauge=False, wait=sleep):
-    """Execute A-B-C-D-E using injected adapters, without creating robot clients.
+    """按 A、B、C、D、E 顺序执行五点巡检。
 
-    ensure_start() must ensure A is reached and stable, including go-to-A if
-    appropriate. robot.go/check_at handle actual navigation and stable poses.
-    observe(point) must retain the original photograph and return an object:
-      B/D model candidate: {status:'candidate_unverified', confirmed:False,
-            checks_passed:True, source:'qwen_estimate', pressure_state:<state>,
-            image_path:<file>}. It is an unverified model judgment, not a measured fact.
-      B/D OpenCV candidate: {status:'candidate_unverified', confirmed:False,
-            checks_passed:True, source:'opencv_estimate', value:<number>, unit:'MPa',
-            calibration_verified:False, guard_mpa:<margin>, pressure_state:<state>}.
-      B/D independently verified: {status:'verified', confirmed:True,
-            checks_passed:True, source:'human'|'validated_instrument',
-            verification_evidence:<nonempty str>, pressure_state:'normal'|'abnormal',
-            image_path:<file>}, or value:<number> and unit:'MPa'. The adapter must independently
-            establish this provenance; model self-assertions do not qualify.
-      C gauge: {status:'candidate_unverified', confirmed:False, checks_passed:True,
-            source:'opencv_estimate', value:<number>, unit:'MPa', calibration_verified:False}.
-      C scene: {status:'scene', checks_passed:True, description:<text>, image_path:<file>}
-    checks_passed only covers adapter checks and never implies independent
-    validation of accuracy. speak_fixed(point,key,id), speak_scene(point,text,id), speak_issue(point,reason,id)
-    and alarm(point,id,3) return matching completion receipts. Fixed keys are
-    start, identify, normal, abnormal, finish. record persists events.
-
-    guard_band is an explicit optional margin in MPa. It is not a measured
-    error bound; if positive, values within it of either setpoint halt for review.
-    Zero applies the operator's inclusive 0.2--0.8 rule to verified readings.
+    ensure_start 负责到达 A 并确认停稳。robot 负责导航和位置复核。
+        observe 负责取图并返回观察结果，原图路径必须存在。
+    B、D 使用电接点表，C 可选择防爆表读数或画面描述。
+    图像估值会保留未校准标记；人工或仪表确认结果需要独立证据。
+    speak_fixed、speak_scene、speak_issue 和 alarm 负责播报或警报。
+    每次播放必须返回对应请求编号和完成状态，record 负责保存事件。
+    guard_band 指定边界附近的缓冲范围，不代表经过测量的误差上限。
     """
     from d435_inspection import ObservationError
+    # B、D 的压力接近上下限时，程序会按配置判断是否需要提示无法确认。
     band = _decimal(guard_band)
     if not Decimal("0") <= band < Decimal("0.3"):
         raise ValueError("边界缓冲必须大于等于零且小于0.3 MPa")
     current, stage = "A", "起点检查"
     observations = {}
     observation_failures = []
+    # 每次播报生成独立编号，只有收到对应的完成回执才能继续。
     def play_fixed(point, key):
         request_id = uuid4().hex
         record("playing_fixed", point=point, phrase_key=key, request_id=request_id)
@@ -85,6 +79,7 @@ def run_three_gauge_patrol(robot, observe, speak_fixed, speak_scene, speak_issue
         _check_receipt(receipt, request_id, "固定语音")
         record("playback_completed", point=point, phrase_key=key, request_id=request_id, receipt=receipt)
 
+    # 根据点位检查照片、读数来源和单位，再判断压力状态。
     def check_observation(point):
         result = observe(point)
         if not isinstance(result, dict):
@@ -174,6 +169,7 @@ def run_three_gauge_patrol(robot, observe, speak_fixed, speak_scene, speak_issue
         play_fixed("A", "start")
         stage = "起点播报后位置复核"
         robot.check_at("A")
+        # 观察点逐个处理，上一点播报和位置复核完成后才去下一点。
         for current in ("B", "C", "D"):
             stage = "导航"
             record("navigating", point=current)
@@ -200,6 +196,7 @@ def run_three_gauge_patrol(robot, observe, speak_fixed, speak_scene, speak_issue
                 result, text, normal = check_observation(current)
             except (MediaError, ObservationRejected) as error:
                 failure = error
+            # 可恢复的取图或识别问题最多补拍一次，补拍前后都复核位置。
             if (isinstance(failure, ObservationError) and (current in ("B", "D") or c_gauge and current == "C") and
                     getattr(failure, 'retryable_image', False) is True):
                 record("observation_retry", point=current, reason=str(failure), attempt=2)

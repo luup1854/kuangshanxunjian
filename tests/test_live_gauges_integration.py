@@ -1,4 +1,4 @@
-"""No-motion checks for the real-observation patrol entry point."""
+"""在不驱动机器狗的情况下测试实时读表入口。"""
 import contextlib
 import io
 import json

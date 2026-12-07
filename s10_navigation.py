@@ -1,5 +1,7 @@
 """S10 原厂本体监控协议的 TLS 客户端。"""
 
+# 原厂 AOS 导航协议适配及导航错误类型。
+
 from collections import deque
 from datetime import datetime
 import json
@@ -25,22 +27,32 @@ NAV_NORMAL_END = 0x2300
 ACTIVE_STATUSES = (1, 2, 3, 5, 0xFF)
 
 
+
+# 导航接口发生错误时使用的基础异常。
 class NavigationError(Exception):
     pass
 
 
+
+# 等待导航结果超时。
 class NavigationTimeout(NavigationError):
     pass
 
 
+
+# 连接或通信发生错误。
 class NavigationConnectionError(NavigationError):
     pass
 
 
+
+# 判断导航是否进入结束状态。
 def terminal_status(status):
     return status["Status"] in (0, 4) and status["ErrorCode"] in (0, NAV_NORMAL_END, NAV_CANCELLED)
 
 
+
+# 通过原厂 AOS 协议查询和控制导航。
 class RobotClient:
     def __init__(self, connection):
         self.connection = connection
@@ -48,6 +60,7 @@ class RobotClient:
         self.receive_buffer = bytearray()
         self.usable = True
 
+    # 连接原厂 AOS 导航接口。
     @classmethod
     def connect(cls):
         host = os.environ.get("S10_AOS_HOST", "10.21.33.103")
@@ -75,6 +88,7 @@ class RobotClient:
     def __exit__(self, *_):
         self.connection.close()
 
+    # 从连接读取指定长度的数据，超时则报错。
     def _fill(self, size, deadline):
         while len(self.receive_buffer) < size:
             remaining = deadline - time.monotonic()
@@ -87,6 +101,7 @@ class RobotClient:
                 raise NavigationConnectionError("AOS 已断开，未收到完整回包。")
             self.receive_buffer.extend(chunk)
 
+    # 封装请求并读取对应响应。
     def request(self, command, items, timeout):
         if not self.usable:
             raise NavigationConnectionError("AOS 会话已失效，未重连发送请求。")
@@ -135,6 +150,7 @@ class RobotClient:
         except (ValueError, KeyError, TypeError) as error:
             raise NavigationError("AOS 返回了无效的协议数据。") from error
 
+    # 查询当前位姿。
     def pose(self, timeout=5):
         result = self.request(MAP_POSE, {}, timeout)
         if type(result.get("Location")) is not int or result["Location"] != 0:
@@ -147,6 +163,7 @@ class RobotClient:
             raise NavigationError("原厂地图位姿缺少有效的 X/Y/Z 或 Yaw。") from error
         return values
 
+    # 等待机器狗停稳并返回位姿。
     def stable_pose(self, timeout):
         deadline = time.monotonic() + timeout
         samples = deque()
@@ -163,22 +180,26 @@ class RobotClient:
             time.sleep(min(0.2, max(0, deadline - time.monotonic())))
         raise NavigationError("在时限内未确认机器狗停稳。")
 
+    # 查询导航状态。
     def status(self, timeout=5):
         result = self.request(NAV_STATUS, {}, timeout)
         return navigation_result(result)
 
+    # 确认当前没有正在执行的导航任务。
     def require_idle(self):
         result = self.status()
         if not terminal_status(result) or result["ErrorCode"] == NAV_CANCELLED:
             raise NavigationError(f"原厂导航状态未就绪（{result}）。")
         return result
 
+    # 请求取消当前导航任务。
     def cancel(self, timeout=3):
         result = self.request(CANCEL_NAVIGATION, {}, timeout)
         if type(result.get("ErrorCode")) is not int:
             raise NavigationError("取消导航未返回有效的 ErrorCode。")
         return {"ErrorCode": result["ErrorCode"]}
 
+    # 下发一个目标点并等待导航响应。
     def navigate(self, name, point, map_id, timeout, value=0):
         goal = {
             "Value": value,
@@ -203,6 +224,8 @@ class RobotClient:
         return result
 
 
+
+# 整理导航响应，判断任务是否完成。
 def navigation_result(items):
     fields = ("Value", "Status", "ErrorCode")
     if any(type(items.get(key)) is not int for key in fields):

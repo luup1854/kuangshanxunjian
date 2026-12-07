@@ -1,4 +1,4 @@
-"""No-motion tests for the optional voice-triggered patrol entry point."""
+"""在不驱动机器狗的情况下测试语音启动巡检。"""
 import contextlib
 import copy
 import fcntl

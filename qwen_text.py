@@ -1,4 +1,6 @@
-"""Image-to-text Qwen streaming client; never requests or generates audio."""
+"""使用千问接口将图片转换为文字，保存流式返回结果。"""
+
+# 千问文字接口：提交图片并保存文字识别结果。
 
 import base64
 from dataclasses import dataclass, field
@@ -16,6 +18,8 @@ MAX_TEXT = 8192
 MAX_EVENT_BYTES = 65536
 
 
+
+# 保存千问文字结果、请求耗时和输入图片信息。
 @dataclass
 class TextResponse:
     text: str = ""
@@ -28,7 +32,7 @@ class TextResponse:
     image_bytes: bytes | None = field(default=None, repr=False)
 
     def save(self, directory):
-        """Persist raw model text, including partial output on a failed stream."""
+        """保存模型返回的原始文字，请求中断时也保留已收到的内容。"""
         directory = Path(directory)
         if self.image_bytes is not None:
             atomic_write(directory / "qwen-input.jpg", self.image_bytes)
@@ -40,8 +44,10 @@ class TextResponse:
         atomic_write(directory / "qwen-text.json", json.dumps(data, ensure_ascii=False, indent=2).encode())
 
 
+
+# 将图片发送给千问并接收文字描述。
 def describe_image(client, image, prompt, result=None, *, json_object=False, timeout=12, total_timeout=120):
-    """Image/text to text, returning only after stop and [DONE]; image may be None."""
+    """提交图片和文字并等待完整文本响应；图片允许为空。"""
     result = result if result is not None else TextResponse()
     if not isinstance(result, TextResponse) or result.text or result.done or result.image_bytes is not None:
         raise ValueError("千问文本响应对象必须为空")
@@ -138,6 +144,8 @@ def describe_image(client, image, prompt, result=None, *, json_object=False, tim
         result.request_s = round(time.monotonic() - started, 3)
 
 
+
+# 检查千问文字服务是否可用。
 def check_service(client, result=None):
-    """Check account/model access using text only, without audio or motion."""
+    """仅通过文字检查账号和模型服务是否可用。"""
     return describe_image(client, None, "请只回答：就绪。", result)

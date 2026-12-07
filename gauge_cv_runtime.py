@@ -1,4 +1,6 @@
-"""Conservative experimental OpenCV gauge reading, not a verified measurement."""
+"""使用试验性图像处理估算压力表读数，结果需要现场校准核对。"""
+
+# 读表配置与结果判断：按路线加载刻度，计算压力状态。
 import hashlib
 import json
 import math
@@ -11,18 +13,20 @@ import numpy as np
 from gauge_needle import NeedleUncertain, _steps, estimate
 
 CALIBRATION_FILE = Path(__file__).resolve().parent / 'gauge_calibration.json'
-# Experimental visual similarity cutoff, not a probability or accuracy rate.
+# 试验用的外观相似度阈值，不表示识别概率或读数准确率。
 MIN_TEMPLATE_SIMILARITY = 0.51
 
 
 class CandidateUncertain(NeedleUncertain):
-    """A candidate was computed, but cannot be reported as a pressure state."""
+    """已经计算出候选读数，但无法确认其压力状态。"""
 
     def __init__(self, message, candidate):
         super().__init__(message)
         self.candidate = candidate
 
 
+
+# 读取路线选择的读表方式，兼容旧配置。
 def _reading_mode(config):
     mode = config.get('reading_mode', 'reference')
     if mode not in ('reference', 'direct'):
@@ -30,8 +34,10 @@ def _reading_mode(config):
     return mode
 
 
+
+# 检查当前地图和路线的 C 点量程及刻度配置。
 def validate_c_calibration(context):
-    """Require C's scale and, in reference mode, its reference image."""
+    """检查 C 点的量程和刻度配置；参考图模式还会核对参考图。"""
     files = [CALIBRATION_FILE, *sorted(CALIBRATION_FILE.parent.glob('gauge_calibration_*.json'))]
     matches = []
     for path in files:
@@ -64,12 +70,10 @@ def validate_c_calibration(context):
         raise NeedleUncertain('C 点防爆表量程、刻度或参考图配置无效') from exc
 
 
-def _align_gauge(reference, image):
-    """Align the photographed outer ring to the fixed calibration image.
 
-    Registration is constrained to small affine corrections and does not
-    validate the calibration or prove that the target is the correct gauge.
-    """
+# 参考图模式下对齐表盘，减小拍摄角度造成的偏差。
+def _align_gauge(reference, image):
+    """将实拍表盘外圈对齐参考图，并限制移动、旋转和形变。图像对齐无法证明表盘身份或标定准确。"""
     if reference is None or image is None or reference.ndim != 3 or image.ndim != 3:
         raise NeedleUncertain('表盘参考图无效')
     size = 180
@@ -113,12 +117,10 @@ def _align_gauge(reference, image):
                      'warning': '对齐仅为图像几何修正，不验证读数和标定'}
 
 
-def _template_pose(reference, image):
-    """Compare the marked outer dial ring over a full rotation.
 
-    This rejects obviously different or rotated images, but is not a proof of
-    gauge identity, optical alignment, or reading accuracy.
-    """
+# 参考图模式下比较表盘外圈，检查外观和方向。
+def _template_pose(reference, image):
+    """比较实拍图与参考图的外圈及旋转方向。相似度不能证明表盘身份或读数准确。"""
     if reference is None or image is None or reference.ndim != 3 or image.ndim != 3:
         raise NeedleUncertain('表盘参考图无效')
     width = 180
@@ -170,12 +172,15 @@ def _template_pose(reference, image):
             'warning': '仅启发式图像比对，并非表型或量程验证'}
 
 
+
+# 根据表盘图估算压力，并按各点范围判断正常或异常。
 def evaluate(point, image, context, calibration_file=CALIBRATION_FILE, *, aligned_output=None):
-    """Estimate a black needle using explicit per-route experimental settings."""
+    """读取当前地图和路线的试验配置，估算黑针读数并判断压力状态。"""
+    # 路线配置以地图全名、地图编号和路线名共同匹配，避免取错场地的刻度。
     base_file = Path(calibration_file)
     files = [base_file]
-    # Keep the original file untouched and retain its schema. Additional routes
-    # get separate files; explicit custom paths remain single-file lookups.
+    # 保留原有配置文件结构，其他路线使用独立配置文件。
+    # 显式指定配置路径时，只检查该文件。
     if base_file.resolve() == CALIBRATION_FILE.resolve():
         files.extend(sorted(base_file.parent.glob('gauge_calibration_*.json')))
     if (not isinstance(context, dict) or not isinstance(context.get('map_name'), str)
@@ -206,6 +211,7 @@ def evaluate(point, image, context, calibration_file=CALIBRATION_FILE, *, aligne
         raise NeedleUncertain('缺少表盘刻度角度')
     details = {'reading_mode': mode}
     options = {'scale_only': True} if point == 'C' else {}
+    # 直接模式使用本次裁剪图；参考图模式先检查并对齐表盘。
     if mode == 'direct':
         options['direct_crop'] = True
     else:
@@ -230,6 +236,7 @@ def evaluate(point, image, context, calibration_file=CALIBRATION_FILE, *, aligne
             exc.alignment = alignment
         raise
     value = Decimal(str(reading['value_mpa_estimate']))
+    # 黑针算法返回按 0～1 归一化的结果，C 点换算到 0～0.1 MPa。
     if point == 'C':
         try:
             minimum = Decimal(str(spec['minimum']))
@@ -248,7 +255,7 @@ def evaluate(point, image, context, calibration_file=CALIBRATION_FILE, *, aligne
     candidate = {'value': float(value), 'unit': 'MPa',
                  'angle_deg': reading.get('angle_deg'), 'confirmed': False,
                  'source': 'opencv_estimate', 'opencv': reading, **details}
-    # Explicit demonstration margin; not an experimentally established error bound.
+    # 这是试验用边界缓冲区，并非通过实验得到的测量误差上限。
     guard = Decimal(str(config.get('guard_mpa', '0.1')))
     if not Decimal('0.1') <= guard < Decimal('0.3'):
         raise CandidateUncertain('试验保护区无效', candidate)

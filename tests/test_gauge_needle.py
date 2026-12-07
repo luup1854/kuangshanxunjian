@@ -1,4 +1,4 @@
-"""Sanity checks of the offline prototype; not measurement validation."""
+"""检查离线读表程序的基本行为，测试结果不代表完成测量校准。"""
 import math
 from pathlib import Path
 import unittest
@@ -82,11 +82,11 @@ class OpenCVNeedleExperimentTests(unittest.TestCase):
             estimate(synthetic(None), TICKS)
 
     def test_overlap_with_spurious_zero_line_is_only_a_diagnostic(self):
-        image = synthetic(279)  # true black needle overlaps the green contact
+        image = synthetic(279)  # 黑色测量针与绿色设定针重合。
         center = (112, 112)
         angle = math.radians(225)
         end = (round(center[0] + 78 * math.sin(angle)), round(center[1] - 78 * math.cos(angle)))
-        cv2.line(image, center, end, (25, 25, 25), 2)  # misleading dark marking
+        cv2.line(image, center, end, (25, 25, 25), 2)  # 容易误认为指针的深色线条。
         with self.assertRaisesRegex(NeedleUncertain, '重合') as caught:
             estimate(image, TICKS)
         candidate = caught.exception.needle_diagnostics['non_contact_hypothesis']
@@ -107,8 +107,8 @@ class OpenCVNeedleExperimentTests(unittest.TestCase):
         self.assertFalse(candidate['usable_for_status'])
 
     def test_two_real_images_are_only_unverified_regressions(self):
-        # Operator-reported values are B=0 and D=0.42 MPa. Calibration angles
-        # below are assumptions; these checks do not establish accuracy.
+        # 现场人员报告 B 点为 0、D 点为 0.42 MPa。
+        # 以下刻度角度仍是试验假设，这些检查不能证明测量精度。
         root = Path('runs/20261127-181339-70lde5ky')
         for point, expected_candidate in (('b', .022), ('d', .489)):
             path = root / f'observation_{point}' / 'gauge.jpg'

@@ -1,5 +1,7 @@
 """通过 NOS 原厂规划器逐点导航。"""
 
+# NOS 本机导航适配：查询位置和状态，向原厂规划器发送目标。
+
 from collections import deque
 from copy import copy
 from datetime import datetime
@@ -31,11 +33,15 @@ GOAL_LINE = re.compile(
 )
 
 
+
+# 获取原厂规划器日志路径。
 def planner_log_path():
     now = datetime.now()
     return PLANNER_LOG_DIR / now.strftime("%Y_%m%d") / f"planner.{now:%Y_%m%d}.log"
 
 
+
+# 计算出发时目标方向，供导航前的朝向处理使用。
 def departure_heading(pose, point):
     heading = math.atan2(point["y_m"] - pose["y_m"], point["x_m"] - pose["x_m"])
     if point.get("reverse", False):
@@ -43,6 +49,8 @@ def departure_heading(pose, point):
     return math.remainder(heading, math.tau), math.remainder(heading - pose["yaw_rad"], math.tau)
 
 
+
+# 记录目标下发及后续状态，用于判断任务进度。
 class GoalEvidence:
     """只接收发点后出现、坐标和朝向匹配的规划器完成记录。"""
 
@@ -51,6 +59,7 @@ class GoalEvidence:
         self.accepted = False
         self.reached = False
 
+    # 从规划器日志中提取与目标有关的状态。
     def observe(self, line):
         if "[新目标点]" in line:
             match = GOAL_LINE.search(line)
@@ -70,6 +79,7 @@ class GoalEvidence:
                 raise NavigationError("NOS 规划器没有确认本次目标成功到达。")
             self.reached = True
 
+    # 只读取日志中新增的内容。
     def read_new_lines(self, stream, path):
         opened = os.fstat(stream.fileno())
         current = path.stat()
@@ -84,6 +94,8 @@ class GoalEvidence:
             self.observe(line)
 
 
+
+# 通过 NOS 本机 ROS 服务执行导航和状态查询。
 class NosRobotClient:
     def __init__(self, ros, node, qos, types, map_info):
         self.ros = ros
@@ -104,6 +116,7 @@ class NosRobotClient:
         node.create_subscription(motion, "/MOTION_INFO", self._on_motion, qos)
         node.create_subscription(odom, "/ODOM", self._on_pose, qos)
 
+    # 创建 ROS 节点并连接原厂服务。
     @classmethod
     def connect(cls, map_info=None):
         try:
@@ -134,18 +147,22 @@ class NosRobotClient:
         self.node.destroy_node()
         self.ros.try_shutdown()
 
+    # 缓存规划器最新状态。
     def _on_status(self, message):
         self.planner = time.monotonic(), (message.data.status, message.data.warning_state)
 
+    # 缓存定位状态。
     def _on_location(self, message):
         value = message.data.total_status
         self.location = time.monotonic(), value
         if value != 0:
             self.poses.clear()
 
+    # 缓存机身运动状态。
     def _on_motion(self, message):
         self.motion = time.monotonic(), (message.data.motion_state.state, message.data.gait_state.gait)
 
+    # 缓存位姿样本，用于判断是否停稳。
     def _on_pose(self, message):
         now = time.monotonic()
         stamp = message.header.stamp.sec * 1_000_000_000 + message.header.stamp.nanosec
@@ -166,12 +183,14 @@ class NosRobotClient:
         while self.poses and now - self.poses[0][0] > 1.2:
             self.poses.popleft()
 
+    # 判断状态数据是否仍在有效时间内。
     @staticmethod
     def _fresh(sample, max_age=1.5):
         if sample is not None and time.monotonic() - sample[0] <= max_age:
             return sample[1]
         return None
 
+    # 处理等待期间收到的 ROS 消息。
     def _spin(self, timeout):
         try:
             self.ros.spin_once(self.node, timeout_sec=timeout)
@@ -179,6 +198,7 @@ class NosRobotClient:
             self.usable = False
             raise NavigationConnectionError(f"NOS 导航通信中断（{type(error).__name__}）。") from error
 
+    # 持续读取状态直到满足条件或超时。
     def _wait(self, read, timeout, error):
         deadline = time.monotonic() + timeout
         while (remaining := deadline - time.monotonic()) > 0:
@@ -188,6 +208,7 @@ class NosRobotClient:
                 return value
         raise NavigationTimeout(error)
 
+    # 读取最新规划状态与告警。
     def status(self, timeout=3):
         started = time.monotonic()
         code, warning = self._wait(
@@ -197,12 +218,14 @@ class NosRobotClient:
         return {"Value": 0, "Status": 0 if (code, warning) == PLANNER_IDLE else 3, "ErrorCode": warning,
                 "planner_status": code, "planner_warning": warning}
 
+    # 确认规划器空闲后再继续。
     def require_idle(self):
         status = self.status()
         if status["Status"] != 0:
             raise NavigationError(f"NOS 规划器未就绪（状态 {status['planner_status']}，告警 {status['planner_warning']}）。")
         return status
 
+    # 等待新采集的定位数据表明机器狗已经停稳。
     def stable_pose(self, timeout):
         # 到点回执可能先于新位姿到达，等待本次停稳检查开始后采集的样本。
         self.poses.clear()
@@ -216,6 +239,7 @@ class NosRobotClient:
 
         return self._wait(stopped, timeout, "在时限内未确认 NOS 定位正常且机器狗停稳。")
 
+    # 汇总规划器状态、服务可用性和停稳情况。
     def diagnostics(self):
         status = self.status()
         pose = dict(zip(POSE_FIELDS, self.stable_pose(4)))
@@ -227,6 +251,7 @@ class NosRobotClient:
                 "navigation_gait": motion == (STANDING_CONTROL, NAVIGATION_GAIT),
                 "pose": pose, "pose_stable": True}
 
+    # 调用原厂服务并检查是否收到预期回执。
     def _call(self, client, request, field, label, expected=True):
         if not client.wait_for_service(timeout_sec=2):
             raise NavigationConnectionError(f"NOS {label}接口未就绪。")
@@ -240,6 +265,7 @@ class NosRobotClient:
         if type(actual) is not type(expected) or actual != expected:
             raise NavigationError(f"NOS 接口拒绝{label}。")
 
+    # 检查起立与运动状态，并准备导航步态。
     def prepare_navigation_gait(self):
         motion_state, gait = self._wait(lambda: self._fresh(self.motion), 3, "未收到机身运动状态。")
         if motion_state != STANDING_CONTROL:
@@ -256,6 +282,7 @@ class NosRobotClient:
             print("已切换到导航平地步态。", flush=True)
         self.navigation_gait_prepared = True
 
+    # 为目标点准备速度、前进或倒退等导航参数。
     def _parameters(self, reverse):
         try:
             import yaml
@@ -292,6 +319,7 @@ class NosRobotClient:
         )
         return params, near_distance, heading_limit
 
+    # 执行单个目标点的导航并等待结果。
     def navigate(self, name, point, _map_id, timeout, value=0, *, verify_origin=None):
         self.require_idle()
         stopped = dict(zip(POSE_FIELDS, self.stable_pose(4)))
@@ -299,8 +327,8 @@ class NosRobotClient:
             verify_origin(stopped)
         params, near_distance, heading_limit = self._parameters(point.get("reverse", False))
         if name == "E" and point.get("reverse", False):
-            # Let the vendor planner handle the departure heading and reverse
-            # travel as one task instead of sending an extra in-place goal.
+            # 让原厂规划器统一处理出发朝向和倒退行驶。
+            # 这样无需额外发送一个原地转向目标。
             print("前往 E：直接下发倒退目标，由原厂规划器处理转向和行驶。", flush=True)
             result = self._send_goal(name, point, params, timeout, value)
             return result | {"departure_alignment": {"status": "vendor_planner"}}
@@ -329,6 +357,7 @@ class NosRobotClient:
         result = self._send_goal(name, point, params, timeout, value)
         return result | {"departure_alignment": departure}
 
+    # 向原厂规划器提交目标并观察执行过程。
     def _send_goal(self, name, point, params, timeout, value):
         if not self.goal.wait_for_service(timeout_sec=2):
             raise NavigationConnectionError("NOS 目标点接口未就绪。")

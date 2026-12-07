@@ -1,5 +1,7 @@
 """机载取图、火山方舟视觉识别和机身播放适配。"""
 
+# 通用媒体工具：保存文件、检查图片及适配旧识别和播报接口。
+
 import base64
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -26,10 +28,14 @@ ARK_PROXY_FILE = ARK_KEY_FILE.with_name(".ark-https-proxy")
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 
 
+
+# 图片、网络或音频处理失败时使用的统一异常。
 class MediaError(Exception):
     pass
 
 
+
+# 先写临时文件再替换目标文件，减少写入中断造成的损坏。
 def atomic_write(path, content):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
         pending = Path(output.name)
@@ -43,6 +49,8 @@ def atomic_write(path, content):
             pending.unlink(missing_ok=True)
 
 
+
+# 读取并检查原厂相机取图地址。
 def checked_camera_url():
     require_program("ffmpeg")
     url = os.environ.get("S10_RTSP_URL", DEFAULT_RTSP)
@@ -52,14 +60,18 @@ def checked_camera_url():
     return url
 
 
+
+# 检查数据是否具有有效的 JPEG 图片标记。
 def check_jpeg(data):
     if len(data) > MAX_IMAGE_BYTES:
         raise MediaError("JPG 超过程序允许的 10 MiB。")
-    # Some cameras or exporters append metadata after the JPEG end marker.
+    # 某些相机或导出工具会在图片结束标记后附加元数据。
     if not data.startswith(b"\xff\xd8\xff") or data.rfind(b"\xff\xd9", 3) == -1:
         raise MediaError("输入或相机输出缺少 JPG 标记。")
 
 
+
+# 从原厂相机读取一帧并保存。
 def capture_frame(url, output, timeout=25):
     command = [
         "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
@@ -78,11 +90,15 @@ def capture_frame(url, output, timeout=25):
     atomic_write(output, result)
 
 
+
+# 限制网络请求自动跳转。
 class NoRedirect(request.HTTPRedirectHandler):
     def redirect_request(self, *_args, **_kwargs):
         return None
 
 
+
+# 读取只保存在本机的项目配置。
 def local_setting(path):
     try:
         return path.read_text(encoding="utf-8").strip()
@@ -92,6 +108,8 @@ def local_setting(path):
         raise MediaError(f"无法读取本地方舟配置 {path.name}。") from exc
 
 
+
+# 整理网络异常信息，便于定位连接问题。
 def network_error_detail(exc):
     reason = exc.reason if isinstance(exc, error.URLError) else exc
     if isinstance(reason, socket.gaierror):
@@ -109,6 +127,8 @@ def network_error_detail(exc):
     return type(reason).__name__
 
 
+
+# 旧方舟模型识别接口，负责图片请求和结果处理。
 @dataclass(frozen=True)
 class ArkVision:
     url: str
@@ -199,6 +219,8 @@ class ArkVision:
             raise MediaError("方舟回包缺少完整有效的识别结果。") from exc
 
 
+
+# 检查模型返回的压力值、单位等字段。
 def validate_reading(result, max_mpa):
     if not isinstance(result, dict) or type(result.get("confirmed")) is not bool:
         raise MediaError("读表结果缺少布尔确认状态。")
@@ -210,6 +232,8 @@ def validate_reading(result, max_mpa):
     return {"confirmed": True, "value": value, "unit": "MPa"}
 
 
+
+# 将结构化读数转换为播报文字。
 def reading_text(gauge_name, reading):
     if reading["confirmed"]:
         number = format(Decimal(str(reading["value"])), "f")
@@ -219,6 +243,8 @@ def reading_text(gauge_name, reading):
     return f"{gauge_name}，读数未确认。"
 
 
+
+# 通过已配置的适配程序播放语音。
 @dataclass(frozen=True)
 class BodySpeaker:
     command: list[str]
@@ -249,11 +275,15 @@ class BodySpeaker:
         return expected
 
 
+
+# 检查运行所需的外部程序是否存在。
 def require_program(command, label=None):
     if shutil.which(command) is None:
         raise MediaError(f"当前运行环境缺少 {label or command}。")
 
 
+
+# 运行外部程序并处理执行失败或超时。
 def run_process(command, timeout, label, data=None):
     try:
         result = subprocess.run(command, input=data, capture_output=True, timeout=timeout, check=True)

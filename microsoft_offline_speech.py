@@ -1,5 +1,7 @@
 """在 NOS 使用已获授权的 Microsoft Embedded Speech 音色。"""
 
+# 微软离线语音适配：加载本机语音组件并生成播报。
+
 from io import BytesIO
 import os
 from pathlib import Path
@@ -16,6 +18,8 @@ from play_on_aos import play_wav
 SDK_PATH = Path(__file__).resolve().with_name(".microsoft-speech-sdk")
 
 
+
+# 查找并加载本机的微软语音 SDK。
 def load_speech_sdk():
     sdk_path = str(SDK_PATH)
     if SDK_PATH.is_dir() and sdk_path not in sys.path:
@@ -29,6 +33,8 @@ def load_speech_sdk():
     return sdk
 
 
+
+# 使用已安装的离线语音资源合成语音。
 class MicrosoftOfflineSpeaker:
     def __init__(self, sdk, synthesizer):
         self.sdk = sdk

@@ -1,4 +1,6 @@
-"""Accept a locally paired G12 microphone recording over TLS."""
+"""通过加密连接接收已配对 G12 的录音，等待手柄按键和巡检口令。"""
+
+# G12 语音入口：等待手柄 A 键、接收录音并验证设备。
 
 import argparse
 from contextlib import contextmanager
@@ -18,6 +20,8 @@ A_KEY = 'G12_KEY_A'
 RECORD_WINDOW = 15
 
 
+
+# 订阅原厂手柄按键消息，等待 G12 实体 A 键。
 @contextmanager
 def gamepad_input(on_key):
     import rclpy
@@ -47,7 +51,10 @@ def gamepad_input(on_key):
         context.try_shutdown()
 
 
+
+# 校验已配对设备并接收 G12 录音。
 class PairedAudioHandler(AudioHandler):
+    # 处理手柄对录音窗口状态的查询。
     def do_GET(self):
         server = self.server
         if self.path == '/ready':
@@ -58,6 +65,7 @@ class PairedAudioHandler(AudioHandler):
             return
         self.send_json(404, error='请使用 G12 巡检录音应用。')
 
+    # 检查请求是否来自已配对的 G12 应用。
     def verify_device(self):
         authenticated = secrets.compare_digest(self.headers.get('X-G12-Device', '').encode(),
                                                self.server.device_key)
@@ -65,6 +73,7 @@ class PairedAudioHandler(AudioHandler):
             self.send_json(403, error='当前应用未获授权，请安装这台机器狗提供的新版 APK。')
         return authenticated
 
+    # 接收录音并返回识别结果。
     def do_POST(self):
         server = self.server
         if self.path != '/audio':
@@ -99,6 +108,8 @@ class PairedAudioHandler(AudioHandler):
         self.send_json(200, transcript=transcript, matched=matched, test_mode=server.test_mode)
 
 
+
+# 保存当前录音窗口与语音识别所需状态。
 class G12Server(HTTPServer):
     def __init__(self):
         self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -106,11 +117,13 @@ class G12Server(HTTPServer):
         self.tls.load_cert_chain(TLS_DIR / 'server.pem', TLS_DIR / 'server.key')
         super().__init__(ADDRESS, PairedAudioHandler)
 
+    # 返回当前有效的录音窗口标识。
     def active_record(self):
         if self.record_id and time.monotonic() < self.record_until:
             return self.record_id
         return None
 
+    # 收到 A 键后开启一次录音窗口。
     def on_gamepad_key(self, key):
         if (key != A_KEY or not self.ready or self.consumed or self.active_record()
                 or time.monotonic() < self.key_enabled_after):
@@ -131,6 +144,8 @@ class G12Server(HTTPServer):
             raise
 
 
+
+# 等待按键和完整口令，识别匹配后才返回成功。
 def wait_for_g12(*, test_mode=False, wait_minutes=15, a_key=True):
     if not a_key:
         raise ValueError('G12 仅支持按 A 键录音。')
@@ -155,6 +170,8 @@ def wait_for_g12(*, test_mode=False, wait_minutes=15, a_key=True):
         return server.consumed
 
 
+
+# 提供独立的 G12 语音监听测试入口。
 def main():
     parser = argparse.ArgumentParser(description='静止测试 G12 新版应用和本机语音识别。')
     parser.add_argument('--wait-minutes', type=int, default=15)

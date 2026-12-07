@@ -1,4 +1,4 @@
-"""G12 interactions are tested with loopback only; no navigation or hardware."""
+"""通过本地回环测试 G12 交互，不控制导航或机身。"""
 import http.client
 from http.server import HTTPServer
 import json

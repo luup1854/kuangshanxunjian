@@ -1,5 +1,7 @@
 """S10 Pro 四点巡检，默认模拟运行。"""
 
+# 巡检命令入口：解析命令，检查设备，并串联导航、观察和播报。
+
 import argparse
 import base64
 import copy
@@ -53,10 +55,14 @@ FIXED_D_TEXT = "压力异常。"
 ALARM_PROMPT = f"请只用普通话朗读这句话，不要添加任何内容：{FIXED_D_TEXT}"
 
 
+
+# 巡检入口发现错误时使用的统一异常。
 class PatrolError(Exception):
     pass
 
 
+
+# 当前位置与目标点不符合要求时使用的异常。
 class PointMismatch(PatrolError):
     def __init__(self, message, pose):
         super().__init__(message)
@@ -66,14 +72,20 @@ class PointMismatch(PatrolError):
 EXPECTED_ERRORS = (PatrolError, NavigationError, MediaError, WaypointError, OSError, ValueError, OverflowError, subprocess.SubprocessError)
 
 
+
+# 生成带时区的记录时间。
 def timestamp():
     return datetime.now().astimezone().isoformat(timespec="milliseconds")
 
 
+
+# 以易读的 JSON 格式输出查询结果。
 def print_json(data):
     print(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False))
 
 
+
+# 保存本轮巡检的状态、事件和结果文件。
 class RunJournal:
     def __init__(self, directory, simulated, gate, gauge_name, route, vision):
         self.directory = directory
@@ -108,6 +120,8 @@ class RunJournal:
         atomic_write(self.directory / "result.json", record.encode("utf-8"))
 
 
+
+# 封装真实机器人导航和停稳检查。
 class LiveRobot:
     def __init__(self, client, route, nav_timeout, journal, map_info, verified_nav_values=False):
         self.client = client
@@ -233,6 +247,8 @@ class LiveRobot:
         state.update(stop_verified=True, pose=dict(zip(POSE_FIELDS, pose)))
 
 
+
+# 模拟导航接口，供软件测试使用。
 class SimulatedRobot:
     def __init__(self, route):
         self.route = route
@@ -248,6 +264,8 @@ class SimulatedRobot:
         return {"Value": 0, "Status": 4, "ErrorCode": 0, "simulated": True}
 
 
+
+# 构造软件模拟使用的示例路线。
 def simulation_route():
     return {"map_name": "模拟地图", "map_id": 0, "frame": "map", "points": {
         name: {"x_m": float(index), "y_m": 0.0, "z_m": 0.0, "yaw_rad": math.pi / 2 if name == "B" else 0.0}
@@ -255,6 +273,8 @@ def simulation_route():
     }}
 
 
+
+# 等待操作员确认，供人工等待模式使用。
 def manual_continue():
     try:
         reply = input("已在第 2 点 B 等待。现场确认后输入 continue 继续。\n")
@@ -264,6 +284,8 @@ def manual_continue():
         raise PatrolError("未收到人工继续确认。")
 
 
+
+# 请求机身播放 WAV，并核对本次播放完成回执。
 def play_aos(wav, request_id):
     payload = {"request_id": request_id, "wav_path": str(wav)}
     try:
@@ -281,6 +303,8 @@ def play_aos(wav, request_id):
         raise MediaError("AOS 播放未返回有效完成回执。") from error
 
 
+
+# 播放已经生成的音频并记录结果。
 def play_recorded(journal, wav, play):
     request_id = uuid4().hex
     journal.update("playing", playback={"request_id": request_id, "status": "started", "wav_path": wav.name})
@@ -294,6 +318,8 @@ def play_recorded(journal, wav, play):
     journal.update("playback_completed", playback=receipt | {"wav_path": wav.name})
 
 
+
+# 调用千问处理照片并保存文字和音频结果。
 def qwen_observation(journal, image, describe, play, play_audio=True, *, expected_text=None):
     result = OmniResponse()
     try:
@@ -329,6 +355,8 @@ def qwen_observation(journal, image, describe, play, play_audio=True, *, expecte
         play_recorded(journal, wav, play)
 
 
+
+# 执行旧四点流程中 B 点的观察任务。
 def observe_at_b(journal, capture, recognize, play, omni=None):
     scene = journal.data["vision"] == "scene"
     field = "observation" if scene else "reading"
@@ -375,6 +403,8 @@ def observe_at_b(journal, capture, recognize, play, omni=None):
         raise PatrolError("识别结果未确认，原图已保存，请现场核对。")
 
 
+
+# 按路线执行旧巡检流程。
 def execute_patrol(robot, journal, gate, capture, recognize, play, omni=None, *, stop_at_b=False, paper_gauge=False, alarm_at_d=False):
     journal.update("checking_start")
     try:
@@ -397,6 +427,8 @@ def execute_patrol(robot, journal, gate, capture, recognize, play, omni=None, *,
     finish_from_b(robot, journal, gate, capture, recognize, play, omni, at_b, paper_gauge=paper_gauge, alarm_at_d=alarm_at_d)
 
 
+
+# 完成 B 点后继续执行剩余路线。
 def finish_from_b(robot, journal, gate, capture, recognize, play, omni, at_b, *, paper_gauge=False, alarm_at_d=False):
     if gate == "manual":
         journal.update("waiting_for_continue")
@@ -471,6 +503,8 @@ def finish_from_b(robot, journal, gate, capture, recognize, play, omni, at_b, *,
     journal.update("completed", completed_at=timestamp())
 
 
+
+# 生成多模态接口联调用的模拟结果。
 def simulate_omni(_image, result, *, prompt=None):
     started = time.monotonic()
     pcm = base64.b64encode(b"\0\0" * 4800).decode()
@@ -484,6 +518,8 @@ def simulate_omni(_image, result, *, prompt=None):
     result.request_s = elapsed(started)
 
 
+
+# 向操作员显示地图、路线、点位顺序和行进方向。
 def display_route(route, stop_at_b=False):
     print(f"地图 {route['map_name']}　MapID {route['map_id']}　路线 {route['route_name']}", flush=True)
     points = POINT_NAMES[:2] if stop_at_b else tuple(name for name in POINT_NAMES if name in route["points"])
@@ -492,6 +528,8 @@ def display_route(route, stop_at_b=False):
                      for name in points), flush=True)
 
 
+
+# 现场核对路线后等待操作员输入启动确认。
 def confirm_route(route, stop_at_b=False):
     display_route(route, stop_at_b)
     try:
@@ -502,6 +540,8 @@ def confirm_route(route, stop_at_b=False):
     raise PatrolError("未收到实机启动确认。")
 
 
+
+# 进入 G12 语音待命，等待已配对手柄发出启动口令。
 def confirm_g12_voice(route):
     from g12_voice import wait_for_g12
 
@@ -520,6 +560,8 @@ def confirm_g12_voice(route):
         raise PatrolError("未收到有效的 G12 语音启动口令。")
 
 
+
+# 口令识别成功后播放确认语音，播完才进入后续流程。
 def play_voice_acknowledgement(journal):
     from speech_cache import get_cached
     wav = get_cached('voice_ack')
@@ -528,6 +570,8 @@ def play_voice_acknowledgement(journal):
     journal.update("voice_acknowledged")
 
 
+
+# 组装观察和播报方法，供旧巡检流程调用。
 def observation_handlers(args, journal):
     if args.gate == "manual":
         return (None, None, None, None)
@@ -572,6 +616,8 @@ def observation_handlers(args, journal):
     return (capture, partial(vision.recognize, max_mpa=args.max_mpa), play, None)
 
 
+
+# 检查到运动主机的音频播放连接。
 def check_aos_audio():
     try:
         check_audio()
@@ -579,6 +625,8 @@ def check_aos_audio():
         raise MediaError(f"AOS 播放前置检查失败：{error}") from error
 
 
+
+# 检查历史照片测试所需的 B、C、D 三张原图。
 def historical_image_paths(directory):
     root = Path(directory).expanduser().resolve()
     paths = {point: root / f'observation_{point.lower()}' / 'original.jpg' for point in ('B', 'C', 'D')}
@@ -590,8 +638,10 @@ def historical_image_paths(directory):
     return paths
 
 
+
+# 组装五点巡检的拍照、读表、播报与记录功能。
 def dynamic_inspection_handlers(journal, live, *, c_gauge=False, historical_images=None):
-    """D435i observations and same-request audio playback for the five-point mode."""
+    """为五点巡检准备取图、读表、固定播报和失败记录等操作。播放完成后核对同一请求的回执。"""
     from d435_inspection import ObservationError, observe
     from d435_camera import color_device
     from speech_cache import SPEECH_TEXTS, get_cached
@@ -639,9 +689,9 @@ def dynamic_inspection_handlers(journal, live, *, c_gauge=False, historical_imag
                 result = observe(point, directory, **kwargs)
             except ObservationError as error:
                 if point in ("B", "D") or (point == "C" and c_gauge):
-                    # Only retry known imaging/visual failures whose evidence was
-                    # actually persisted. Unknown/configuration errors are not
-                    # promoted to recoverable camera faults.
+                    # 仅对已保存记录、且属于已知取图或图像识别问题的失败进行补拍。
+                    # 未知错误和配置错误需要保留原始原因。
+                    # 避免把它们误判为可以通过补拍解决的问题。
                     try:
                         metadata = json.loads((directory / "observation.json").read_text(encoding="utf-8"))
                     except (OSError, ValueError, TypeError) as exc:
@@ -745,8 +795,8 @@ def dynamic_inspection_handlers(journal, live, *, c_gauge=False, historical_imag
             journal.checkpoint()
 
     def do_speak_issue(point, reason, request_id):
-        # Keep the original reason in the journal; use a short offline
-        # category so it can still be spoken during network failures.
+        # 原始失败原因保存在巡检记录中。
+        # 播报时使用简短的本地分类，网络故障时也能播放。
         lower = reason.lower()
         if point in ("B", "D"):
             key = ("camera_failed" if any(term in lower for term in
@@ -783,6 +833,8 @@ def dynamic_inspection_handlers(journal, live, *, c_gauge=False, historical_imag
     return do_observe, do_speak_fixed, do_speak_scene, do_speak_issue, do_alarm
 
 
+
+# 保存失败阶段及停止状态，便于现场排查。
 def save_failure(journal, error, robot=None):
     failed_stage = journal.data["stage"]
     if failed_stage == "scheduling_frozen" and journal.data.get("failed_stage"):
@@ -809,6 +861,8 @@ def save_failure(journal, error, robot=None):
     journal.update("interrupted" if interrupted else "paused", best_effort=True)
 
 
+
+# 检查参数、地图和设备，再选择模拟或真实巡检流程。
 def run_patrol(args):
     live = args.live
     backend = getattr(args, "nav_backend", "aos")
@@ -900,7 +954,7 @@ def run_patrol(args):
                         raise PatrolError("语音待命期间地图发生变化，请重新启动并确认路线。")
                     if RouteStore().select(map_info, args.route, complete=True) != route_snapshot:
                         raise PatrolError("语音待命期间路线发生变化，请重新启动并确认路线。")
-                    # Hardware may have disconnected while listening.
+                    # 语音待命期间设备可能断开，需要重新检查。
                     handlers = dynamic_inspection_handlers(journal, live, c_gauge=not enable_c_scene,
                                **({'historical_images': historical_images} if historical_images else {}))
                     play_voice_acknowledgement(journal)
@@ -958,6 +1012,8 @@ def run_patrol(args):
             raise
 
 
+
+# 只读查询当前地图位姿。
 def pose_command(args):
     map_info = active_map()
     with RobotClient.connect() as client:
@@ -974,6 +1030,8 @@ def pose_command(args):
     print_json(result | {"map_name": map_info[0], "map_id": map_info[1], "frame": "map", "location": 0})
 
 
+
+# 单独测试图片输入和千问音频输出。
 def omni_command(args):
     RUNS.mkdir(exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix="omni-", dir=RUNS))
@@ -997,6 +1055,8 @@ def omni_command(args):
         raise
 
 
+
+# 检查命令行参数是否为正数。
 def positive_number(value):
     number = float(value)
     if not math.isfinite(number) or number <= 0:
@@ -1004,6 +1064,8 @@ def positive_number(value):
     return number
 
 
+
+# 检查语速参数是否在允许范围内。
 def speech_speed(value):
     speed = positive_number(value)
     if not 0.6 <= speed <= 1.4:
@@ -1011,6 +1073,8 @@ def speech_speed(value):
     return speed
 
 
+
+# 解析命令行参数并调用相应功能。
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)

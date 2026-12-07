@@ -1,9 +1,6 @@
-"""Verified local cache for the finite set of patrol announcements.
+"""管理巡检固定播报的本地语音缓存。使用缓存时会检查文字、音频格式及文件摘要。"""
 
-No navigation, playback, or hardware access occurs here. Cache hits require no
-cloud connection or credentials. Only complete audio with matching generated
-text, a valid 16 kHz WAV, and matching metadata/digest can be used.
-"""
+# 固定语音缓存：生成、保存并核对巡检时使用的播报音频。
 
 import argparse
 import hashlib
@@ -34,14 +31,18 @@ SPEECH_TEXTS = {
 }
 
 
+
+# 统一标点和空格，便于比较固定语音文字。
 def _text_key(text):
-    """Ignore spacing and sentence punctuation while preserving decimal points."""
+    """比较文字时忽略空格和句末标点，保留小数点。"""
     text = re.sub(r"(?<!\d)\.|\.(?!\d)", "", text)
     return re.sub(r"[\s，。,！!：:、；;]", "", text)
 
 
+
+# 校验缓存文字、音频和摘要后返回本地 WAV。
 def get_cached(key, cache_dir=DEFAULT_CACHE_DIR, *, voice=None):
-    """Return a valid cache path or raise; no network access is performed."""
+    """检查缓存文件并返回音频路径；检查过程不访问网络。"""
     if key not in SPEECH_TEXTS:
         raise MediaError("未知固定播报类型。")
     root = Path(cache_dir)
@@ -63,8 +64,10 @@ def get_cached(key, cache_dir=DEFAULT_CACHE_DIR, *, voice=None):
     return wav
 
 
+
+# 优先使用现有缓存，缺失或失效时重新生成。
 def ensure_phrase(key, cache_dir=DEFAULT_CACHE_DIR, *, client=None):
-    """Reuse a valid cache, otherwise generate and validate a new announcement."""
+    """优先复用有效缓存，缺失或不匹配时重新生成对应语音。"""
     if key not in SPEECH_TEXTS:
         raise MediaError("未知固定播报类型。")
     desired_voice = client.voice if client is not None else None
@@ -89,18 +92,22 @@ def ensure_phrase(key, cache_dir=DEFAULT_CACHE_DIR, *, client=None):
         record = {"version": 1, "key": key, "text": SPEECH_TEXTS[key],
                   "model": MODEL, "voice": client.voice,
                   "sha256": hashlib.sha256(data).hexdigest()}
-        # If interrupted between these writes, the digest check rejects a
-        # mismatched WAV/manifest pair rather than playing the wrong clip.
+        # 如果音频和记录文件写入之间发生中断，摘要校验会发现两者不一致。
+        # 程序因此不会把不匹配的音频当作有效缓存。
         atomic_write(root / f"{key}.wav", data)
         atomic_write(root / f"{key}.json", (json.dumps(record, ensure_ascii=False, indent=2) + "\n").encode())
     return get_cached(key, root, voice=client.voice)
 
 
+
+# 检查或准备全部固定播报。
 def ensure_all(cache_dir=DEFAULT_CACHE_DIR, *, client=None):
-    """Return all cache paths, generating only missing or invalid clips."""
+    """逐条检查或生成所有固定播报音频。"""
     return {key: ensure_phrase(key, cache_dir, client=client) for key in SPEECH_TEXTS}
 
 
+
+# 提供固定语音缓存的检查与生成命令。
 def main():
     parser = argparse.ArgumentParser(description="生成或检查固定巡检语音；不会播放或驱动机器狗。")
     parser.add_argument("action", choices=("prepare", "check"))

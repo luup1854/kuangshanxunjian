@@ -1,5 +1,7 @@
 """在 NOS 用本地模型生成普通话，经 AOS 播放。"""
 
+# 本地语音适配：将文字转换为音频，供旧流程使用。
+
 import argparse
 from pathlib import Path
 import subprocess
@@ -18,6 +20,8 @@ DEFAULT_VOICE = "zf_001"
 DEFAULT_SPEED = 0.85
 
 
+
+# 使用本地语音资源生成播报音频。
 class OfflineSpeaker:
     def __init__(self, sdk, engine, voice, speed):
         self.sdk = sdk
@@ -103,6 +107,8 @@ class OfflineSpeaker:
                 "voice_provider": "melo_offline" if self.voice == "melo" else "kokoro_offline"}
 
 
+
+# 限制连续合成任务，管理本地语音运行资源。
 class ThrottledOfflineSpeaker(OfflineSpeaker):
     """在限速的独立进程中合成，避免占满导航主机的 CPU 核心。"""
 
@@ -138,6 +144,8 @@ class ThrottledOfflineSpeaker(OfflineSpeaker):
         run_process(command, 420, "限速语音合成", text.encode("utf-8"))
 
 
+
+# 提供本地语音合成的命令行入口。
 def main():
     parser = argparse.ArgumentParser(description="生成限速离线语音")
     parser.add_argument("--synthesize", required=True, type=Path)

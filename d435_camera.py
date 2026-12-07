@@ -1,4 +1,6 @@
-"""Find the D435i color camera and capture a verified full-resolution frame."""
+"""查找 D435i 彩色设备，并采集经过格式检查的全分辨率照片。"""
+
+# D435i 彩色取图：查找设备、设置参数并拍摄一张照片。
 
 import os
 from pathlib import Path
@@ -9,11 +11,11 @@ import cv2
 
 D435I_VENDOR_ID = '8086'
 D435I_PRODUCT_ID = '0b3a'
-# by-id index numbers can collide between the D435i depth and colour interfaces.
+# 深度与彩色接口的设备索引可能重复，需要结合设备属性区分。
 DEFAULT_DEVICE = None
 
-# On-site comparisons showed that automatic white balance gave the white dial
-# a green cast. Use the measured neutral setting and keep exposure automatic.
+# 现场对比发现自动白平衡会让白色表盘偏绿。
+# 因此采用现场核对过的固定白平衡，同时保留自动曝光。
 REFERENCE_CONTROLS = {
     'exposure_auto': 3,
     'white_balance_temperature_auto': 0,
@@ -26,6 +28,8 @@ REFERENCE_CONTROLS = {
 }
 
 
+
+# 读取并核对相机当前参数，确保拍照使用预期设置。
 def read_camera_controls(device):
     names = (*REFERENCE_CONTROLS, 'gain', 'exposure_absolute')
     try:
@@ -45,8 +49,10 @@ def read_camera_controls(device):
     return values
 
 
+
+# 设置相机曝光、白平衡等参数，随后读取回执。
 def configure_camera(device):
-    """Apply reference settings to the previously verified D435i RGB node."""
+    """对已确认的彩色设备设置项目要求的相机参数，并读取回执。"""
     controls = ','.join(f'{key}={value}' for key, value in REFERENCE_CONTROLS.items())
     try:
         subprocess.run(['v4l2-ctl', '-d', device, '--set-ctrl=' + controls],
@@ -56,8 +62,10 @@ def configure_camera(device):
     return read_camera_controls(device)
 
 
+
+# 查询相机支持的 1080p 帧率，选择不超过 30 帧的最高值。
 def capture_frame_rate(device):
-    """Choose the fastest available 1080p YUYV mode up to 30 fps."""
+    """查询设备支持的 1080p 彩色格式，选择不超过 30 帧每秒的最高帧率。"""
     try:
         formats = subprocess.run(['v4l2-ctl', '-d', str(device), '--list-formats-ext'],
                                  capture_output=True, text=True, timeout=5, check=True).stdout
@@ -78,8 +86,10 @@ def capture_frame_rate(device):
     return max(supported)
 
 
+
+# 查找唯一可访问的 D435i 彩色设备，设备编号可能随插拔变化。
 def color_device(device=None):
-    """Find one D435i RGB capture node, checking identity, permissions and format."""
+    """根据设备身份、读写权限和图像格式查找唯一的 D435i 彩色节点。"""
     nodes = [Path(device).resolve()] if device else sorted(Path('/sys/class/video4linux').glob('video*'))
     candidates = []
     for node in nodes:
@@ -106,6 +116,8 @@ def color_device(device=None):
     return str(path)
 
 
+
+# 等待相机画面稳定后拍摄 JPG，并检查分辨率和采集参数。
 def capture(output, device=DEFAULT_DEVICE):
     device = color_device(device)
     frame_rate = capture_frame_rate(device)

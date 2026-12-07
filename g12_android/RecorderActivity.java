@@ -33,6 +33,7 @@ import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManagerFactory;
 import org.json.JSONObject;
 
+// G12 手柄上的录音界面，负责录音并将音频发送到导航主机识别。
 public final class RecorderActivity extends Activity {
     private static final int RATE = 16000;
     private static final int SECONDS = 4;
@@ -79,11 +80,13 @@ public final class RecorderActivity extends Activity {
         }
     }
 
+    // 在后台等待导航主机开放录音窗口，避免阻塞界面。
     private void startPolling() {
         final int session = ++generation;
         new Thread(() -> listen(session), "g12-patrol-listen").start();
     }
 
+    // 按 A 键后录音、上传，并在界面显示整句识别结果。
     private void listen(int session) {
         String lastRecord = "";
         boolean ready = false;
@@ -125,6 +128,7 @@ public final class RecorderActivity extends Activity {
         }
     }
 
+    // 在界面线程显示当前会话的提示信息。
     private void show(int session, String text) {
         runOnUiThread(() -> {
             if (session == generation) {
@@ -138,6 +142,7 @@ public final class RecorderActivity extends Activity {
         super.onStop();
     }
 
+    // 使用手柄内置麦克风录制 4 秒，并打包为 WAV 音频。
     private byte[] capture(int session) throws IOException {
         int channel = AudioFormat.CHANNEL_IN_MONO;
         int coding = AudioFormat.ENCODING_PCM_16BIT;
@@ -199,6 +204,7 @@ public final class RecorderActivity extends Activity {
         return wav.array();
     }
 
+    // 使用预先配对的证书验证导航主机身份。
     private SSLSocketFactory trustedServer() throws Exception {
         Certificate certificate = CertificateFactory.getInstance("X.509").generateCertificate(
                 new ByteArrayInputStream(Base64.decode(SERVER_CERTIFICATE, Base64.DEFAULT)));
@@ -212,6 +218,7 @@ public final class RecorderActivity extends Activity {
         return tls.getSocketFactory();
     }
 
+    // 向导航主机查询录音状态或上传录音，并读取返回结果。
     private JSONObject request(SSLSocketFactory tls, String path, byte[] audio, String record) throws Exception {
         HttpsURLConnection connection = (HttpsURLConnection) new URL(SERVER + path).openConnection();
         connection.setSSLSocketFactory(tls);

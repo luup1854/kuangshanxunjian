@@ -1,4 +1,6 @@
-"""Decode G12 recordings and recognize complete patrol commands locally."""
+"""解码 G12 手柄录音，并在导航主机上离线识别完整的巡检口令。"""
+
+# G12 录音处理：解码手柄音频，用本地模型识别启动口令。
 
 from http.server import BaseHTTPRequestHandler
 import json
@@ -16,10 +18,14 @@ MAX_BYTES = 1024 * 1024
 PATROL_START_PHRASES = ('开始巡检', '开始矿山巡检')
 
 
+
+# 只有整句符合启动口令时才触发巡检。
 def is_start_transcript(transcript):
     return transcript.strip().rstrip('。！？!?').strip() in PATROL_START_PHRASES
 
 
+
+# 加载本地中文语音模型，后续识别不需要联网。
 def make_recognizer():
     model, tokens = MODEL_DIR / 'model.int8.onnx', MODEL_DIR / 'tokens.txt'
     if not model.is_file() or not tokens.is_file():
@@ -32,6 +38,8 @@ def make_recognizer():
         paraformer=str(model), tokens=str(tokens), sample_rate=SAMPLE_RATE, num_threads=2)
 
 
+
+# 将解码后的音频交给本地模型，返回识别文字。
 def transcribe(samples, recognizer):
     stream = recognizer.create_stream()
     stream.accept_waveform(SAMPLE_RATE, samples)
@@ -39,6 +47,8 @@ def transcribe(samples, recognizer):
     return stream.result.text
 
 
+
+# 将 G12 发送的录音转换为模型需要的单声道音频。
 def decode_audio(payload):
     if payload[:4] == b'RIFF' and payload[8:12] == b'WAVE':
         container = 'wav'
@@ -66,6 +76,8 @@ def decode_audio(payload):
     return np.frombuffer(result.stdout, dtype='<i2').astype(np.float32) / 32768
 
 
+
+# 处理录音请求的基础方法。
 class AudioHandler(BaseHTTPRequestHandler):
     def setup(self):
         self.request.settimeout(6)

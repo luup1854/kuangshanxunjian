@@ -1,4 +1,6 @@
-"""Read and record S10 Pro map waypoints on the NOS navigation host."""
+"""在 NOS 导航主机查询地图位姿，并录制和查看巡检点位。"""
+
+# 点位管理命令：查询定位、录制点位以及列出路线。
 
 import argparse
 from collections import deque
@@ -22,18 +24,26 @@ MIN_SPACING_M = 0.05
 MIN_TURN_RAD = math.radians(15)
 
 
+
+# 地图或点位操作失败时使用的异常。
 class WaypointError(Exception):
     pass
 
 
+
+# 计算两个位置在地图平面内的距离。
 def distance_xy(first, second):
     return math.hypot(first["x_m"] - second["x_m"], first["y_m"] - second["y_m"])
 
 
+
+# 计算两个朝向之间的最小角度差。
 def yaw_distance(first, second):
     return abs(math.remainder(first["yaw_rad"] - second["yaw_rad"], math.tau))
 
 
+
+# 检查路线中相邻点位是否满足基本要求。
 def check_adjacent_points(points):
     for first, second in zip(POINT_NAMES, POINT_NAMES[1:]):
         if first not in points or second not in points:
@@ -43,6 +53,8 @@ def check_adjacent_points(points):
             raise WaypointError(f"{first} 和 {second} 的位置与朝向过于接近，请核对录点。")
 
 
+
+# 查询当前激活地图的完整名称和编号。
 def active_map():
     service = subprocess.run(
         ["systemctl", "show", "localization.service", "--no-pager", "-p", "ActiveState",
@@ -69,6 +81,8 @@ def active_map():
     return target.name, ids[0], invocation, link.lstat().st_mtime_ns
 
 
+
+# 从定位消息提取位置与朝向。
 def odometry_pose(message):
     position = message.pose.pose.position
     q = message.pose.pose.orientation
@@ -83,6 +97,8 @@ def odometry_pose(message):
     return values
 
 
+
+# 根据连续位姿判断机器狗是否基本停稳。
 def pose_is_stable(samples):
     first_time, first = samples[0]
     if len(samples) < 4 or samples[-1][0] - first_time < STABLE_SECONDS:
@@ -94,6 +110,8 @@ def pose_is_stable(samples):
     )
 
 
+
+# 读取当前地图、定位状态及机器狗位姿。
 def read_map_pose(timeout, require_stable):
     try:
         import rclpy
@@ -171,6 +189,8 @@ def read_map_pose(timeout, require_stable):
         rclpy.try_shutdown()
 
 
+
+# 读取旧版点位文件。
 def read_saved(path=POINTS_FILE):
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -179,6 +199,8 @@ def read_saved(path=POINTS_FILE):
     return validate_saved(data, path)
 
 
+
+# 检查已保存路线的基本格式。
 def validate_saved(data, source):
     if not isinstance(data, dict) or data.get("schema_version") != 1:
         raise WaypointError(f"无法识别录点文件格式：{source}")
@@ -193,6 +215,8 @@ def validate_saved(data, source):
     return data
 
 
+
+# 提供查询位姿、录点和查看路线的命令行入口。
 def main():
     from route_store import RouteStore
 

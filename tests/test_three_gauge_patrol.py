@@ -1,4 +1,4 @@
-"""No-motion coverage of the operator's test workflow and failure gates."""
+"""在不驱动机器狗的情况下测试五点巡检流程及失败处理。"""
 import contextlib
 import io
 import tempfile

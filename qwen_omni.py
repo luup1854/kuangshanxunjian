@@ -1,5 +1,7 @@
 """百炼 Qwen Omni 的流式图像描述和音频。"""
 
+# 千问多模态接口：读取本机配置，接收文字和语音结果。
+
 import base64
 import binascii
 from dataclasses import dataclass, field
@@ -37,10 +39,14 @@ MAX_ENCODED_AUDIO = SOURCE_RATE * 2 * MAX_AUDIO_SECONDS * 4 // 3 + 16384
 MAX_EVENT_BYTES = MAX_ENCODED_AUDIO + 16384
 
 
+
+# 千问音频处理失败时使用的异常。
 class OmniAudioError(MediaError):
     pass
 
 
+
+# 读取本机配置文件，并检查文件权限。
 def read_qwen_env():
     settings = {}
     try:
@@ -69,10 +75,14 @@ def read_qwen_env():
     return settings
 
 
+
+# 计算请求或处理环节所用的时间。
 def elapsed(start):
     return round(time.monotonic() - start, 3)
 
 
+
+# 保存千问返回的文字、音频片段和时间信息。
 @dataclass
 class OmniResponse:
     text: str = ""
@@ -99,6 +109,8 @@ class OmniResponse:
             atomic_write(directory / "qwen-audio.b64", "\n".join(self.audio_chunks).encode("utf-8"))
 
 
+
+# 接收流式返回内容，并检查结束状态。
 def receive_stream(stream, result, started, deadline):
     encoded_size = 0
     while not result.done:
@@ -168,6 +180,8 @@ def receive_stream(stream, result, started, deadline):
         raise MediaError("千问未返回可保存的画面描述。")
 
 
+
+# 解码模型返回的音频片段。
 def decode_audio(chunks):
     # 百炼示例将 Base64 片段拼起来解码。遇到独立带 padding 的块也逐块校验。
     data = bytearray()
@@ -185,6 +199,8 @@ def decode_audio(chunks):
     return data
 
 
+
+# 检查 WAV 文件格式和采样率。
 def check_wav(path, rate):
     try:
         with path.open("rb") as source:
@@ -203,6 +219,8 @@ def check_wav(path, rate):
         raise OmniAudioError("WAV 不完整或音频格式不符合预期。") from exc
 
 
+
+# 将原始音频数据写成 WAV 文件。
 def write_pcm_wav(path, data, rate):
     if not data or len(data) % 2 or len(data) > rate * 2 * MAX_AUDIO_SECONDS:
         raise OmniAudioError("千问 PCM 音频不完整或长度超出限制。")
@@ -211,6 +229,8 @@ def write_pcm_wav(path, data, rate):
         audio.writeframes(data)
 
 
+
+# 将云端音频转换为机身播放所需格式。
 def convert_audio(result, directory):
     if not result.done or result.finish_reason != "stop":
         raise OmniAudioError("千问未确认音频完整。")
@@ -233,6 +253,8 @@ def convert_audio(result, directory):
     return wav
 
 
+
+# 封装千问接口地址、认证配置及请求方法。
 @dataclass(frozen=True)
 class QwenOmni:
     url: str
